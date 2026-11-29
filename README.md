@@ -72,7 +72,7 @@ Choose **Google Gemini** as the speech provider and paste a Gemini API key. Hush
 - **Smart** (default) removes fillers and false starts, keeps only your final self-correction, formats lists, numbers, dates, and currency, and applies spoken edits such as "delete the last sentence" or "make that a bulleted list".
 - **Direct** is verbatim: an exact word-for-word transcript.
 
-For `gemini-3.5-transcribe`, the mode's speech prompt becomes **Custom vocabulary**: list names and terms separated by commas or new lines and they are sent as `custom_vocabulary` (up to 1,000 terms; Google recommends about 100), and a fixed language is sent as `language_codes` (auto-detect sends none). For multimodal Gemini models, it becomes **Speech prompt & vocabulary** and any names, jargon, or style hints you enter are appended to Gemini's transcription instruction.
+For `gemini-3.5-transcribe`, the mode's speech prompt becomes **Custom vocabulary**: list names and terms separated by commas or new lines and they are sent as `custom_vocabulary` (up to 1,000 terms; Google recommends about 100), and a fixed language is sent as `language_codes` (auto-detect sends none). For multimodal Gemini models (and Gemini second-stage cleanup models), it becomes **Speech prompt & vocabulary** and you can pick a **Thinking level** (`Minimal`, `Low`, `Medium`, `High`, `Extra high`, or `Auto`; defaults to `Low` for faster responses).
 
 ### Microsoft MAI-Transcribe
 
