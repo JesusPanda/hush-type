@@ -183,7 +183,7 @@ export function ExtraParamsEditor({ provider, stage, onChange }: { provider: Pro
       <p>{isGeminiDedicatedTranscribe(provider, stage)
         ? "Merged into the JSON body. Dots nest, for example generation_config.transcription_config.language_codes = [\"en-US\", \"it-IT\"]. Numbers, booleans, and JSON are parsed."
         : isNativeGeminiSpeech(provider, stage)
-        ? "Merged into the JSON body. Dots nest, for example generation_config.thinking_level = minimal (or low, medium, high). Numbers, booleans, and JSON are parsed."
+        ? "Merged into the JSON body. Dots nest, for example generation_config.temperature = 0 or generation_config.max_output_tokens = 2048. Numbers, booleans, and JSON are parsed. Set a value to null to remove a default field."
         : stage === "transcription"
         ? "Added as form fields, for example temperature = 0 or timestamp_granularities[] = word. Set a value to null to drop a default field (language, prompt, response_format)."
         : "Merged into the JSON body, for example reasoning_effort = low or max_tokens = 800. Dots nest (reasoning.effort). Numbers, booleans, and JSON are parsed. Set temperature = null to drop it."}</p>

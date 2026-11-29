@@ -50,6 +50,7 @@ import {
   TEMPLATE_PRESETS,
   applyTemplatePreset,
   isGeminiDedicatedTranscribe,
+  isGeminiThinkingStage,
   isNativeGeminiSpeech,
   normalizeSettings,
   pigmentFor,
@@ -65,6 +66,7 @@ import {
   type ProviderSettings,
   type RecordingState,
   type RequestFormat,
+  type ThinkingLevel,
   type TranscribeMode,
   type UpdateInfo,
   type View,
@@ -573,6 +575,7 @@ function ProviderEditor({ profile, stage, onChange, onSaveKey }: ProviderEditorP
         <label className="span-two"><span>API endpoint {provider.endpoint.includes("YOUR-RESOURCE") && <small className="warn">Replace YOUR-RESOURCE with your resource name</small>}</span><input className="code" spellCheck={false} value={provider.endpoint} onChange={(event) => onChange({ ...provider, endpoint: event.target.value })} /></label>
         <label className="span-two"><span>Models endpoint <small>Optional. Used to list available models.</small></span><input className="code" spellCheck={false} value={provider.modelsEndpoint} onChange={(event) => onChange({ ...provider, modelsEndpoint: event.target.value })} /></label>
         {isNativeGeminiSpeech(provider, stage) && <GeminiModePicker value={provider.transcribeMode} onChange={(transcribeMode) => onChange({ ...provider, transcribeMode })} />}
+        {isGeminiThinkingStage(provider) && <GeminiThinkingPicker model={provider.model} stage={stage} value={provider.thinkingLevel} onChange={(thinkingLevel) => onChange({ ...provider, thinkingLevel })} />}
         {stage === "transcription" && <label className="span-two setting-row"><div><strong>Always send WAV audio</strong><small>Needed by APIs that reject WebM (Microsoft MAI accepts WAV, MP3, FLAC). Silence trimming already sends WAV.</small></div><input type="checkbox" checked={provider.forceWav} onChange={(event) => onChange({ ...provider, forceWav: event.target.checked })} /></label>}
       </div>
       {modelsState === "error" && <div className="models-message error">{modelsError}</div>}
@@ -606,6 +609,88 @@ function GeminiModePicker({ value, onChange }: { value: TranscribeMode; onChange
       <div>
         {GEMINI_MODES.map((mode) => (
           <button type="button" role="radio" key={mode.id} aria-checked={mode.id === value} className={mode.id === value ? "active" : ""} onClick={() => onChange(mode.id)}>{mode.label}</button>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+const GEMINI_THINKING_LEVELS: Array<{ id: ThinkingLevel; label: string; description: string }> = [
+  {
+    id: "minimal",
+    label: "Minimal",
+    description: "Fastest, near-off reasoning. Supported on Gemini 3 Flash and Flash-Lite models.",
+  },
+  {
+    id: "low",
+    label: "Low",
+    description: "Fast responses with light reasoning. Recommended default for dictation and cleanup.",
+  },
+  {
+    id: "medium",
+    label: "Medium",
+    description: "Balanced speed and reasoning depth.",
+  },
+  {
+    id: "high",
+    label: "High",
+    description: "Deeper reasoning; slower time to first word.",
+  },
+  {
+    id: "xhigh",
+    label: "Extra high",
+    description: "Maximum reasoning depth; slowest. Supported on Gemini 4 Hydrogen and Neon.",
+  },
+  {
+    id: "default",
+    label: "Auto",
+    description: "Uses the model's built-in default thinking level without sending an override.",
+  },
+];
+
+const thinkingLevelWarning = (model: string, level: ThinkingLevel, stage: PipelineStage): string | null => {
+  const id = model.trim().toLowerCase();
+  if (!id) return null;
+  if (level === "minimal" && stage === "transcription") {
+    if (id.startsWith("gemini-4") || id.startsWith("gemini-3.8") || id.startsWith("gemini-3.7") || id.includes("-pro")) {
+      return "Not supported by this model on the Interactions API — use Low instead.";
+    }
+  }
+  if (level === "xhigh" && id.startsWith("gemini-") && !id.includes("hydrogen") && !id.includes("neon")) {
+    return "Only supported on Gemini 4 Hydrogen and Neon models.";
+  }
+  return null;
+};
+
+/** Thinking level selector for Gemini models (Interactions API and OpenAI-compatible chat). */
+function GeminiThinkingPicker({
+  model,
+  stage,
+  value,
+  onChange,
+}: {
+  model: string;
+  stage: PipelineStage;
+  value: ThinkingLevel;
+  onChange: (level: ThinkingLevel) => void;
+}) {
+  const active = GEMINI_THINKING_LEVELS.find((level) => level.id === value) ?? GEMINI_THINKING_LEVELS[1];
+  const warning = thinkingLevelWarning(model, value, stage);
+  return (
+    <div className="span-two format-switch" role="radiogroup" aria-label="Thinking level">
+      <span>Thinking level {warning ? <small className="warn">{warning}</small> : <small>{active.description}</small>}</span>
+      <div>
+        {GEMINI_THINKING_LEVELS.map((level) => (
+          <button
+            type="button"
+            role="radio"
+            key={level.id}
+            aria-checked={level.id === value}
+            className={level.id === value ? "active" : ""}
+            onClick={() => onChange(level.id)}
+          >
+            {level.label}
+          </button>
         ))}
       </div>
     </div>

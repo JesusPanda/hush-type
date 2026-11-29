@@ -58,6 +58,9 @@ struct ProviderSettings {
     /// Gemini transcription mode: `smart` (cleanup, formatting, voice editing) or `verbatim`.
     #[serde(default = "default_transcribe_mode")]
     transcribe_mode: String,
+    /// Gemini thinking level: `low` (default), `minimal`, `medium`, `high`, `xhigh`, or `default` (model default).
+    #[serde(default = "default_thinking_level")]
+    thinking_level: String,
 }
 
 fn default_format() -> String {
@@ -66,6 +69,10 @@ fn default_format() -> String {
 
 fn default_transcribe_mode() -> String {
     "smart".into()
+}
+
+fn default_thinking_level() -> String {
+    "low".into()
 }
 
 impl ProviderSettings {
@@ -150,6 +157,7 @@ fn groq_transcription() -> ProviderSettings {
         template: RequestTemplate::default(),
         force_wav: false,
         transcribe_mode: default_transcribe_mode(),
+        thinking_level: default_thinking_level(),
     }
 }
 
@@ -165,6 +173,7 @@ fn cerebras_cleanup() -> ProviderSettings {
         template: RequestTemplate::default(),
         force_wav: false,
         transcribe_mode: default_transcribe_mode(),
+        thinking_level: default_thinking_level(),
     }
 }
 
@@ -917,6 +926,19 @@ fn is_gemini_transcribe_model(model: &str) -> bool {
     model.trim().to_ascii_lowercase().contains("transcribe")
 }
 
+/// Maps the saved thinking level setting to the Gemini API value (`None` omits the override).
+fn gemini_thinking_level(level: &str) -> Option<&'static str> {
+    match level.trim().to_ascii_lowercase().as_str() {
+        "default" => None,
+        "minimal" => Some("minimal"),
+        "low" => Some("low"),
+        "medium" => Some("medium"),
+        "high" => Some("high"),
+        "xhigh" => Some("xhigh"),
+        _ => Some("low"),
+    }
+}
+
 fn gemini_transcription_body(
     provider: &ProviderSettings,
     vars: &Vars,
@@ -967,7 +989,7 @@ fn gemini_transcription_body(
                 "\nVocabulary and style hints (prefer these exact spellings when heard): {prompt}"
             ));
         }
-        json!({
+        let mut request = json!({
             "model": provider.model.trim(),
             "system_instruction": instruction,
             "input": [
@@ -982,7 +1004,11 @@ fn gemini_transcription_body(
                 },
             ],
             "store": false,
-        })
+        });
+        if let Some(level) = gemini_thinking_level(&provider.thinking_level) {
+            request["generation_config"] = json!({ "thinking_level": level });
+        }
+        request
     };
     for param in provider
         .extra_params
@@ -1059,14 +1085,12 @@ fn wrap_transcript(text: &str) -> String {
     )
 }
 
-async fn send_openai_chat(
-    client: &reqwest::Client,
+fn openai_chat_body(
     provider: &ProviderSettings,
     vars: &Vars,
-    key: &str,
     system_prompt: &str,
     text: &str,
-) -> Result<adapters::HttpOutcome, String> {
+) -> Value {
     let mut body = json!({
         "model": provider.model,
         "temperature": 0.2,
@@ -1075,6 +1099,11 @@ async fn send_openai_chat(
             { "role": "user", "content": wrap_transcript(text) }
         ]
     });
+    if provider.provider == "gemini" && !is_gemini_transcribe_model(&provider.model) {
+        if let Some(level) = gemini_thinking_level(&provider.thinking_level) {
+            body["reasoning_effort"] = json!(level);
+        }
+    }
     for param in provider
         .extra_params
         .iter()
@@ -1087,6 +1116,18 @@ async fn send_openai_chat(
         ));
         set_json_path(&mut body, param.key.trim(), value);
     }
+    body
+}
+
+async fn send_openai_chat(
+    client: &reqwest::Client,
+    provider: &ProviderSettings,
+    vars: &Vars,
+    key: &str,
+    system_prompt: &str,
+    text: &str,
+) -> Result<adapters::HttpOutcome, String> {
+    let body = openai_chat_body(provider, vars, system_prompt, text);
     let mut request = client.post(provider.endpoint.trim()).json(&body);
     if !key.is_empty() {
         request = request.bearer_auth(key);
@@ -2134,7 +2175,7 @@ mod tests {
         );
         assert_eq!(smart_body["model"], "gemini-3.5-flash-lite");
         assert_eq!(smart_body["store"], false);
-        assert!(smart_body.get("generation_config").is_none());
+        assert_eq!(smart_body["generation_config"]["thinking_level"], "low");
         let smart_instruction = smart_body["system_instruction"]
             .as_str()
             .expect("system_instruction should be a string");
@@ -2160,7 +2201,7 @@ mod tests {
         verbatim_provider.model = "gemini-3.5-flash-lite".into();
         let verbatim_body =
             gemini_transcription_body(&verbatim_provider, &Vars::new(), "QUJD".into(), "audio/wav");
-        assert!(verbatim_body.get("generation_config").is_none());
+        assert_eq!(verbatim_body["generation_config"]["thinking_level"], "low");
         let verbatim_instruction = verbatim_body["system_instruction"]
             .as_str()
             .expect("system_instruction should be a string");
@@ -2173,16 +2214,70 @@ mod tests {
     }
 
     #[test]
-    fn gemini_multimodal_body_applies_extra_params() {
+    fn gemini_multimodal_body_applies_thinking_levels_and_extra_params() {
         let mut provider = gemini_provider("smart");
-        provider.model = "gemini-3.5-flash-lite".into();
+        provider.model = "gemini-4-hydrogen".into();
+        for level in ["minimal", "low", "medium", "high", "xhigh"] {
+            provider.thinking_level = level.into();
+            let body =
+                gemini_transcription_body(&provider, &Vars::new(), "QUJD".into(), "audio/wav");
+            assert_eq!(body["generation_config"]["thinking_level"], level);
+            assert!(body["generation_config"].get("transcription_config").is_none());
+        }
+
+        // "default" omits thinking_level so Google uses the model's built-in default.
+        provider.thinking_level = "default".into();
+        let default_body =
+            gemini_transcription_body(&provider, &Vars::new(), "QUJD".into(), "audio/wav");
+        assert!(default_body.get("generation_config").is_none());
+
+        // Extra params can still override the configured thinking level.
+        provider.thinking_level = "low".into();
         provider.extra_params.push(KeyValue {
             key: "generation_config.thinking_level".into(),
             value: "minimal".into(),
         });
+        let overridden =
+            gemini_transcription_body(&provider, &Vars::new(), "QUJD".into(), "audio/wav");
+        assert_eq!(overridden["generation_config"]["thinking_level"], "minimal");
+        assert!(overridden["generation_config"]
+            .get("transcription_config")
+            .is_none());
+    }
+
+    #[test]
+    fn gemini_dedicated_transcribe_never_sends_thinking_level() {
+        let mut provider = gemini_provider("smart");
+        provider.model = "gemini-3.5-transcribe".into();
+        provider.thinking_level = "low".into();
         let body = gemini_transcription_body(&provider, &Vars::new(), "QUJD".into(), "audio/wav");
-        assert_eq!(body["generation_config"]["thinking_level"], "minimal");
-        assert!(body["generation_config"].get("transcription_config").is_none());
+        assert!(body["generation_config"].get("thinking_level").is_none());
+        assert_eq!(
+            body["generation_config"]["transcription_config"],
+            json!({ "mode": "smart" })
+        );
+    }
+
+    #[test]
+    fn gemini_chat_body_sets_reasoning_effort_from_thinking_level() {
+        let mut provider = cerebras_cleanup();
+        provider.provider = "gemini".into();
+        provider.model = "gemini-4-hydrogen".into();
+        let body = openai_chat_body(&provider, &Vars::new(), "Fix text.", "hello");
+        assert_eq!(body["reasoning_effort"], "low");
+
+        provider.thinking_level = "xhigh".into();
+        let xhigh_body = openai_chat_body(&provider, &Vars::new(), "Fix text.", "hello");
+        assert_eq!(xhigh_body["reasoning_effort"], "xhigh");
+
+        provider.thinking_level = "default".into();
+        let default_body = openai_chat_body(&provider, &Vars::new(), "Fix text.", "hello");
+        assert!(default_body.get("reasoning_effort").is_none());
+
+        // Non-Gemini chat providers do not get a reasoning_effort field automatically.
+        let cerebras = cerebras_cleanup();
+        let cerebras_body = openai_chat_body(&cerebras, &Vars::new(), "Fix text.", "hello");
+        assert!(cerebras_body.get("reasoning_effort").is_none());
     }
 
     #[test]
@@ -2288,10 +2383,11 @@ mod tests {
     }
 
     #[test]
-    fn saved_providers_default_to_smart_mode() {
+    fn saved_providers_default_to_smart_mode_and_low_thinking() {
         let saved = r#"{"provider":"gemini","endpoint":"","model":"gemini-3.5-transcribe"}"#;
         let provider: ProviderSettings = serde_json::from_str(saved).expect("parses");
         assert_eq!(provider.transcribe_mode, "smart");
+        assert_eq!(provider.thinking_level, "low");
     }
 
     #[test]

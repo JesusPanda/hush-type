@@ -313,8 +313,8 @@ button.pipe-end:hover { color: var(--ink); }
 .form-grid label { min-width: 0; display: flex; flex-direction: column; gap: 7px; }
 .form-grid .span-two { grid-column: span 2; }
 .form-grid label > span, .format-switch > span, .field-block > span, .template-section > span { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; color: var(--ink-2); font-size: 12.5px; font-weight: 500; }
-.form-grid label > span small, .field-block > span small, .template-section > span small { color: var(--ink-3); font-size: 12px; font-weight: 400; }
-.form-grid label > span small.warn { color: var(--coral); }
+.form-grid label > span small, .format-switch > span small, .field-block > span small, .template-section > span small { color: var(--ink-3); font-size: 12px; font-weight: 400; }
+.form-grid label > span small.warn, .format-switch > span small.warn { color: var(--coral); }
 .form-grid label > span small.ok { display: inline-flex; align-items: center; gap: 4px; color: var(--ink-3); }
 .form-grid label > span small.ok svg { color: var(--pig); }
 .form-grid label.needs-attention input { border-color: var(--coral-line); }
@@ -331,8 +331,8 @@ button.pipe-end:hover { color: var(--ink); }
 .spinning { animation: spin .8s linear infinite; }
 
 .format-switch { display: flex; flex-direction: column; gap: 7px; }
-.format-switch > div { display: grid; grid-template-columns: 1fr 1fr; padding: 3px; border: 1px solid var(--line-2); border-radius: 10px; background: var(--well); }
-.format-switch button { height: 30px; border: 0; border-radius: 7px; background: transparent; color: var(--ink-3); font-size: 12.5px; font-weight: 500; }
+.format-switch > div { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; padding: 3px; border: 1px solid var(--line-2); border-radius: 10px; background: var(--well); }
+.format-switch button { height: 30px; padding: 0 6px; border: 0; border-radius: 7px; background: transparent; color: var(--ink-3); font-size: 12.5px; font-weight: 500; white-space: nowrap; }
 .format-switch button:hover { color: var(--ink-2); }
 .format-switch button.active { background: var(--raise); color: var(--ink); box-shadow: inset 0 -2px 0 var(--pig); }
 

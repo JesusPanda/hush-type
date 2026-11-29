@@ -47,9 +47,13 @@ export interface ProviderSettings {
   forceWav: boolean;
   /** Gemini transcription: "smart" cleans up, formats, and applies spoken edits; "verbatim" is word for word. */
   transcribeMode: TranscribeMode;
+  /** Gemini thinking level: defaults to "low" for faster responses; "default" omits the override. */
+  thinkingLevel: ThinkingLevel;
 }
 
 export type TranscribeMode = "smart" | "verbatim";
+export type ThinkingLevel = "default" | "minimal" | "low" | "medium" | "high" | "xhigh";
+export const THINKING_LEVELS: readonly ThinkingLevel[] = ["default", "minimal", "low", "medium", "high", "xhigh"];
 
 /** True when the model ID is a dedicated Gemini Transcribe model (uses transcription_config). */
 export const isGeminiTranscribeModel = (model: string) =>
@@ -62,6 +66,10 @@ export const isNativeGeminiSpeech = (value: ProviderSettings, stage: PipelineSta
 /** True when the speech stage uses a dedicated Gemini Transcribe model (Smart/Direct + custom_vocabulary). */
 export const isGeminiDedicatedTranscribe = (value: ProviderSettings, stage: PipelineStage) =>
   isNativeGeminiSpeech(value, stage) && isGeminiTranscribeModel(value.model);
+
+/** True when the stage uses a built-in Gemini request on a model that supports thinking_level. */
+export const isGeminiThinkingStage = (value: ProviderSettings) =>
+  value.provider === "gemini" && value.format === "openai" && !isGeminiTranscribeModel(value.model);
 
 export interface DictationProfile {
   id: string;
@@ -170,6 +178,7 @@ const provider = (settings: Partial<ProviderSettings> & Pick<ProviderSettings, "
   template: emptyTemplate(),
   forceWav: false,
   transcribeMode: "smart",
+  thinkingLevel: "low",
   ...settings,
 });
 
@@ -186,6 +195,9 @@ export const normalizeProvider = (value: Partial<ProviderSettings> & Pick<Provid
   template: { ...emptyTemplate(), ...(value.template ?? {}) },
   forceWav: value.forceWav ?? false,
   transcribeMode: value.transcribeMode === "verbatim" ? "verbatim" : "smart",
+  thinkingLevel: THINKING_LEVELS.includes(value.thinkingLevel as ThinkingLevel)
+    ? (value.thinkingLevel as ThinkingLevel)
+    : "low",
 });
 
 /** Each mode wears one pigment across the app and the floating pop-up. */
