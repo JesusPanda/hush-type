@@ -127,6 +127,84 @@ async function trimToSpeech(blob: Blob, thresholdDb: number): Promise<Recording 
   return toWavRecording(compact, sampleRate);
 }
 
+export interface StartOptions {
+  /**
+   * Streams the microphone as 16 kHz, 16-bit, mono little-endian PCM in ~100 ms chunks, for
+   * live transcription. stop() then resolves with the same audio as a 16 kHz WAV.
+   */
+  onPcm?: (chunk: Uint8Array) => void;
+}
+
+const LIVE_RATE = 16000;
+/** 100 ms of audio at 16 kHz, the chunk size Gemini Live recommends. */
+const LIVE_CHUNK_SAMPLES = 1600;
+
+const toPcm16 = (samples: Float32Array) => {
+  const bytes = new Uint8Array(samples.length * 2);
+  const view = new DataView(bytes.buffer);
+  for (let index = 0; index < samples.length; index += 1) {
+    const clamped = Math.max(-1, Math.min(1, samples[index]));
+    view.setInt16(index * 2, clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff, true);
+  }
+  return bytes;
+};
+
+/** Linear-interpolation resampler that keeps its position across chunks. */
+class StreamResampler {
+  private tail = new Float32Array(0);
+  private position = 0;
+  constructor(private readonly ratio: number) {}
+
+  push(input: Float32Array): Float32Array {
+    if (this.ratio === 1) return input.slice();
+    const buffer = new Float32Array(this.tail.length + input.length);
+    buffer.set(this.tail);
+    buffer.set(input, this.tail.length);
+    const output: number[] = [];
+    let position = this.position;
+    while (position + 1 < buffer.length) {
+      const left = Math.floor(position);
+      const fraction = position - left;
+      output.push(buffer[left] * (1 - fraction) + buffer[left + 1] * fraction);
+      position += this.ratio;
+    }
+    const keep = Math.floor(position);
+    this.tail = buffer.slice(keep);
+    this.position = position - keep;
+    return Float32Array.from(output);
+  }
+}
+
+interface PcmStream {
+  processor: ScriptProcessorNode;
+  sink: GainNode;
+  resampler: StreamResampler;
+  pending: Float32Array[];
+  pendingLength: number;
+  all: Float32Array[];
+  allLength: number;
+  onPcm: (chunk: Uint8Array) => void;
+}
+
+const joinSamples = (parts: Float32Array[], length: number) => {
+  const joined = new Float32Array(length);
+  let offset = 0;
+  for (const part of parts) { joined.set(part, offset); offset += part.length; }
+  return joined;
+};
+
+/** Sends whole 100 ms chunks, or everything that is left when `flush` is set. */
+const drainPcm = (stream: PcmStream, flush: boolean) => {
+  while (stream.pendingLength >= LIVE_CHUNK_SAMPLES || (flush && stream.pendingLength > 0)) {
+    const joined = joinSamples(stream.pending, stream.pendingLength);
+    const size = flush ? joined.length : LIVE_CHUNK_SAMPLES;
+    stream.onPcm(toPcm16(joined.subarray(0, size)));
+    const rest = joined.slice(size);
+    stream.pending = rest.length ? [rest] : [];
+    stream.pendingLength = rest.length;
+  }
+};
+
 export function useRecorder() {
   const [isRecording, setIsRecording] = useState(false);
   const [levels, setLevels] = useState<number[]>(Array(18).fill(0.16));
@@ -137,8 +215,19 @@ export function useRecorder() {
   const chunksRef = useRef<Blob[]>([]);
   const startedAtRef = useRef(0);
   const animationRef = useRef<number | null>(null);
+  const pcmRef = useRef<PcmStream | null>(null);
+
+  const stopPcm = useCallback(() => {
+    const stream = pcmRef.current;
+    pcmRef.current = null;
+    if (!stream) return;
+    stream.processor.onaudioprocess = null;
+    stream.processor.disconnect();
+    stream.sink.disconnect();
+  }, []);
 
   const stopTracks = useCallback(() => {
+    stopPcm();
     streamRef.current?.getTracks().forEach((track) => track.stop());
     streamRef.current = null;
     if (animationRef.current) cancelAnimationFrame(animationRef.current);
@@ -147,7 +236,7 @@ export function useRecorder() {
     audioContextRef.current = null;
     setLevels(Array(18).fill(0.16));
     setInputLevelDb(-60);
-  }, []);
+  }, [stopPcm]);
 
   useEffect(() => stopTracks, [stopTracks]);
 
@@ -174,19 +263,41 @@ export function useRecorder() {
     tick();
   }, []);
 
-  const start = useCallback(async () => {
+  const start = useCallback(async (options: StartOptions = {}) => {
     const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
-    const preferred = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4"].find((type) => MediaRecorder.isTypeSupported(type));
-    const recorder = new MediaRecorder(stream, preferred ? { mimeType: preferred } : undefined);
     const audioContext = new AudioContext();
     const source = audioContext.createMediaStreamSource(stream);
     const analyser = audioContext.createAnalyser();
     analyser.fftSize = 1024;
     source.connect(analyser);
     chunksRef.current = [];
-    recorder.ondataavailable = (event) => { if (event.data.size) chunksRef.current.push(event.data); };
-    recorder.start(200);
-    recorderRef.current = recorder;
+    if (options.onPcm) {
+      // Live mode streams PCM instead of recording a compressed file. ScriptProcessorNode is
+      // deprecated but works in every Tauri webview without loading a worklet module.
+      const processor = audioContext.createScriptProcessor(2048, 1, 1);
+      const sink = audioContext.createGain();
+      sink.gain.value = 0;
+      const pcm: PcmStream = { processor, sink, resampler: new StreamResampler(audioContext.sampleRate / LIVE_RATE), pending: [], pendingLength: 0, all: [], allLength: 0, onPcm: options.onPcm };
+      processor.onaudioprocess = (event) => {
+        if (pcmRef.current !== pcm) return;
+        const resampled = pcm.resampler.push(event.inputBuffer.getChannelData(0));
+        if (!resampled.length) return;
+        pcm.pending.push(resampled); pcm.pendingLength += resampled.length;
+        pcm.all.push(resampled); pcm.allLength += resampled.length;
+        drainPcm(pcm, false);
+      };
+      source.connect(processor);
+      processor.connect(sink);
+      sink.connect(audioContext.destination);
+      pcmRef.current = pcm;
+      recorderRef.current = null;
+    } else {
+      const preferred = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4"].find((type) => MediaRecorder.isTypeSupported(type));
+      const recorder = new MediaRecorder(stream, preferred ? { mimeType: preferred } : undefined);
+      recorder.ondataavailable = (event) => { if (event.data.size) chunksRef.current.push(event.data); };
+      recorder.start(200);
+      recorderRef.current = recorder;
+    }
     streamRef.current = stream;
     audioContextRef.current = audioContext;
     startedAtRef.current = Date.now();
@@ -195,6 +306,16 @@ export function useRecorder() {
   }, [animateLevels]);
 
   const stop = useCallback((options: StopOptions) => new Promise<Recording>((resolve, reject) => {
+    const pcm = pcmRef.current;
+    if (pcm) {
+      // Send what is left, then hand back the whole take as WAV for history, retries, and fallback.
+      drainPcm(pcm, true);
+      const samples = joinSamples(pcm.all, pcm.allLength);
+      setIsRecording(false);
+      stopTracks();
+      resolve({ bytes: encodeWav(samples, LIVE_RATE), mimeType: "audio/wav", durationMs: Math.round((samples.length / LIVE_RATE) * 1000) });
+      return;
+    }
     const recorder = recorderRef.current;
     if (!recorder || recorder.state === "inactive") { reject(new Error("No recording is active.")); return; }
     recorder.onerror = () => reject(new Error("The microphone recording failed."));
@@ -232,9 +353,10 @@ export function useRecorder() {
     if (recorder && recorder.state !== "inactive") { recorder.onstop = null; recorder.stop(); }
     recorderRef.current = null;
     chunksRef.current = [];
+    stopPcm();
     setIsRecording(false);
     stopTracks();
-  }, [stopTracks]);
+  }, [stopPcm, stopTracks]);
 
   return { isRecording, levels, inputLevelDb, start, stop, cancel };
 }

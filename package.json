@@ -1,7 +1,7 @@
 {
   "name": "hush-type",
   "private": true,
-  "version": "0.3.2",
+  "version": "0.4.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -11,8 +11,8 @@
     "check": "tsc --noEmit"
   },
   "dependencies": {
-    "@fontsource-variable/funnel-display": "^5.3.0",
-    "@fontsource-variable/funnel-sans": "^5.3.0",
+    "@fontsource-variable/geist-mono": "^5.3.1",
+    "@fontsource-variable/mona-sans": "^5.3.1",
     "@tauri-apps/api": "^2.8.0",
     "lucide-react": "^0.468.0",
     "react": "^19.0.0",
