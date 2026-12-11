@@ -105,6 +105,40 @@ export interface DictationProfile {
   color?: string;
 }
 
+export type OverlayPlacement =
+  | "bottom-center"
+  | "center"
+  | "top-center"
+  | "top-left"
+  | "top-right"
+  | "bottom-left"
+  | "bottom-right"
+  | "custom";
+
+export const OVERLAY_PLACEMENTS: ReadonlyArray<{ id: OverlayPlacement; label: string; shortLabel: string }> = [
+  { id: "top-left", label: "Top left", shortLabel: "TL" },
+  { id: "top-center", label: "Top center", shortLabel: "TC" },
+  { id: "top-right", label: "Top right", shortLabel: "TR" },
+  { id: "center", label: "Center of screen", shortLabel: "Center" },
+  { id: "bottom-left", label: "Bottom left", shortLabel: "BL" },
+  { id: "bottom-center", label: "Bottom center", shortLabel: "BC" },
+  { id: "bottom-right", label: "Bottom right", shortLabel: "BR" },
+  { id: "custom", label: "Custom (drag to place)", shortLabel: "Drag" },
+];
+
+export interface MonitorOption {
+  id: string;
+  name: string;
+  width: number;
+  height: number;
+  x: number;
+  y: number;
+  scaleFactor: number;
+  isPrimary: boolean;
+}
+
+export type AppTheme = "dark" | "light";
+
 export interface AppSettings {
   profiles: DictationProfile[];
   activeProfileId: string;
@@ -112,7 +146,11 @@ export interface AppSettings {
   cancelShortcut: string;
   overlayEnabled: boolean;
   overlaySuccessDurationMs?: number;
+  overlayPlacement?: OverlayPlacement;
+  /** "active" (focused window screen), "cursor" (mouse screen), "primary", or a specific monitor id from listMonitors(). */
+  overlayMonitor?: string;
   overlayPosition?: { x: number; y: number };
+  theme?: AppTheme;
   checkUpdatesOnStartup?: boolean;
 }
 
@@ -238,8 +276,15 @@ export const unusedPigment = (profiles: DictationProfile[]) => {
   return (MODE_PIGMENTS.find((item) => !taken.has(item.id)) ?? MODE_PIGMENTS[profiles.length % MODE_PIGMENTS.length]).id;
 };
 
+const VALID_OVERLAY_PLACEMENTS = new Set<string>(OVERLAY_PLACEMENTS.map((item) => item.id));
+
 export const normalizeSettings = (settings: AppSettings): AppSettings => ({
   ...settings,
+  overlayPlacement: VALID_OVERLAY_PLACEMENTS.has(settings.overlayPlacement ?? "")
+    ? (settings.overlayPlacement as OverlayPlacement)
+    : "bottom-center",
+  overlayMonitor: settings.overlayMonitor?.trim() || "active",
+  theme: settings.theme === "light" ? "light" : "dark",
   checkUpdatesOnStartup: settings.checkUpdatesOnStartup ?? true,
   profiles: settings.profiles.map((profile) => ({
     ...profile,
@@ -694,6 +739,9 @@ export const createDefaultSettings = (): AppSettings => ({
   cancelShortcut: "CommandOrControl+Shift+Escape",
   overlayEnabled: true,
   overlaySuccessDurationMs: 650,
+  overlayPlacement: "bottom-center",
+  overlayMonitor: "active",
+  theme: "dark",
   checkUpdatesOnStartup: true,
 });
 

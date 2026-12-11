@@ -4,6 +4,8 @@ import type {
   AppSettings,
   HistoryItem,
   ModelOption,
+  MonitorOption,
+  OverlayPlacement,
   PipelineStage,
   ProviderSettings,
   ProviderTestResult,
@@ -77,32 +79,39 @@ export async function transcribe(
         : "This is a preview transcription recorded in browser mode.",
     };
   }
-  return invoke<TranscriptionResult>("transcribe_audio", {
-    audio: Array.from(audio),
-    mimeType,
-    profileId,
+  return invoke<TranscriptionResult>("transcribe_audio", audio, {
+    headers: {
+      "x-mime-type": encodeURIComponent(mimeType),
+      "x-profile-id": encodeURIComponent(profileId),
+    },
   });
 }
 
-/**
- * Opens a Gemini Transcribe Live session for a dictation that is starting. Pass the speech
- * settings on screen: they can be newer than the saved ones right after switching engines.
- */
 /** Opens a live session. With `typeLive`, finished sentences are typed into the focused app as they arrive. */
 export async function liveStart(profileId: string, provider: ProviderSettings, typeLive: boolean): Promise<number> {
   if (!isTauri()) throw new Error("Live transcription needs the desktop app.");
   return invoke<number>("live_start", { profileId, provider, typeLive });
 }
 
-/** Queues 16 kHz, 16-bit mono PCM for the session. */
+/** Queues 16 kHz, 16-bit mono PCM for the session via raw binary IPC. */
 export async function liveAudio(sessionId: number, chunk: Uint8Array): Promise<void> {
   if (!isTauri()) return;
-  await invoke("live_audio", { sessionId, chunk: Array.from(chunk) });
+  await invoke("live_audio", chunk, {
+    headers: {
+      "x-session-id": String(sessionId),
+    },
+  });
 }
 
 /** Ends the turn, waits for the final transcript, and runs the second model. */
 export async function liveFinish(sessionId: number, audio: Uint8Array, mimeType: string, profileId: string): Promise<TranscriptionResult> {
-  return invoke<TranscriptionResult>("live_finish", { sessionId, audio: Array.from(audio), mimeType, profileId });
+  return invoke<TranscriptionResult>("live_finish", audio, {
+    headers: {
+      "x-session-id": String(sessionId),
+      "x-mime-type": encodeURIComponent(mimeType),
+      "x-profile-id": encodeURIComponent(profileId),
+    },
+  });
 }
 
 export async function liveCancel(sessionId: number): Promise<void> {
@@ -129,6 +138,11 @@ export async function pasteText(text: string): Promise<void> {
   await invoke("paste_text", { text });
 }
 
+export async function cancelPaste(): Promise<void> {
+  if (!isTauri()) return;
+  await invoke("cancel_paste");
+}
+
 export async function loadHistory(): Promise<HistoryItem[]> {
   if (!isTauri()) {
     return JSON.parse(localStorage.getItem("hushtype-history") ?? "[]") as HistoryItem[];
@@ -147,7 +161,12 @@ export async function saveHistory(items: HistoryItem[]): Promise<void> {
 /** Saves a recording whose transcription failed. Returns the file path, or null outside the desktop app. */
 export async function saveFailedRecording(audio: Uint8Array, mimeType: string, fileStem: string): Promise<string | null> {
   if (!isTauri()) return null;
-  return invoke<string>("save_failed_recording", { audio: Array.from(audio), mimeType, fileStem });
+  return invoke<string>("save_failed_recording", audio, {
+    headers: {
+      "x-mime-type": encodeURIComponent(mimeType),
+      "x-file-stem": encodeURIComponent(fileStem),
+    },
+  });
 }
 
 /** Opens the failed-recordings folder, selecting `path` if given. */
@@ -168,11 +187,74 @@ export interface OverlayPayload {
   cleanupEnabled: boolean;
   /** Pigment hex of the dictating mode. */
   color?: string;
+  /** True only when overlayPlacement is "custom", so the pill can be dragged. */
+  draggable?: boolean;
+  /** True when showing a settings placement preview rather than a live dictation. */
+  preview?: boolean;
+}
+
+export async function listMonitors(): Promise<MonitorOption[]> {
+  if (!isTauri()) {
+    return [
+      {
+        id: "browser-primary",
+        name: "Display 1 (Primary) · 1920×1080",
+        width: 1920,
+        height: 1080,
+        x: 0,
+        y: 0,
+        scaleFactor: 1,
+        isPrimary: true,
+      },
+    ];
+  }
+  return invoke<MonitorOption[]>("list_monitors");
 }
 
 export async function setOverlay(payload: OverlayPayload): Promise<void> {
   if (!isTauri()) return;
   await invoke("set_overlay", { payload });
+}
+
+export async function previewOverlay(options?: {
+  placement?: OverlayPlacement;
+  monitor?: string;
+  color?: string;
+  profileName?: string;
+}): Promise<void> {
+  if (!isTauri()) return;
+  await invoke("preview_overlay", {
+    placement: options?.placement,
+    monitor: options?.monitor,
+    color: options?.color,
+    profileName: options?.profileName,
+  });
+}
+
+export async function dismissPreviewOverlay(): Promise<void> {
+  if (!isTauri()) return;
+  await invoke("dismiss_preview_overlay");
+}
+
+/** Sends compact 7-bar live microphone levels directly to the overlay window while recording. */
+export async function emitOverlayLevels(levels: number[]): Promise<void> {
+  if (!isTauri()) return;
+  await invoke("emit_overlay_levels", { levels });
+}
+
+export async function onOverlayLevels(callback: (levels: number[]) => void): Promise<UnlistenFn> {
+  if (!isTauri()) return () => undefined;
+  return listen<number[]>("overlay-levels", (event) => callback(event.payload));
+}
+
+export async function onMainVisibility(callback: (visible: boolean) => void): Promise<UnlistenFn> {
+  if (!isTauri()) return () => undefined;
+  return listen<boolean>("main-visibility", (event) => callback(event.payload));
+}
+
+export async function onOverlayPosition(callback: (position: { x: number; y: number }) => void): Promise<UnlistenFn> {
+  if (!isTauri()) return () => undefined;
+  return listen<{ x: number; y: number }>("overlay-position", (event) => callback(event.payload));
 }
 
 export async function onCancelShortcut(callback: () => void): Promise<UnlistenFn> {
@@ -198,6 +280,11 @@ export async function requestOverlayCancel(): Promise<void> {
 export async function startOverlayDrag(): Promise<void> {
   if (!isTauri()) return;
   await invoke("start_overlay_drag");
+}
+
+export async function hideMainWindow(): Promise<void> {
+  if (!isTauri()) return;
+  await invoke("hide_main_window");
 }
 
 export async function checkForUpdates(): Promise<UpdateInfo | null> {

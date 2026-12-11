@@ -11,7 +11,7 @@ use base64::Engine;
 use futures_util::{SinkExt, StreamExt};
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::time::Duration;
+use std::{collections::VecDeque, time::Duration};
 use tauri::{AppHandle, Emitter};
 use tokio::{
     sync::{mpsc, oneshot},
@@ -53,8 +53,9 @@ pub struct LiveConfig {
     pub auto_activity: bool,
 }
 
-/// Receives the committed transcript (final segments only) every time it changes.
-pub type CommitSink = Box<dyn Fn(&str) + Send + Sync>;
+/// Receives the growing live transcript (interim + final) every time it changes, and returns
+/// `true` if the words are being typed directly into an external app's cursor.
+pub type CommitSink = Box<dyn Fn(&str) -> bool + Send + Sync>;
 
 pub enum Command {
     Audio(Vec<u8>),
@@ -264,10 +265,17 @@ impl Transcript {
     }
 
     fn preview(&self) -> String {
-        match (self.committed.is_empty(), self.interim.trim().is_empty()) {
+        let interim = self.interim.trim();
+        match (self.committed.is_empty(), interim.is_empty()) {
             (_, true) => self.committed.clone(),
-            (true, false) => self.interim.trim().to_string(),
-            (false, false) => format!("{} {}", self.committed, self.interim.trim()),
+            (true, false) => interim.to_string(),
+            (false, false) => {
+                if self.smart && interim.starts_with(&self.committed) {
+                    interim.to_string()
+                } else {
+                    format!("{} {interim}", self.committed)
+                }
+            }
         }
     }
 
@@ -333,12 +341,12 @@ fn close_reason(frame: Option<&tokio_tungstenite::tungstenite::protocol::CloseFr
     }
 }
 
-fn remember(log: &mut Vec<String>, started: Instant, raw: &str) {
+fn remember(log: &mut VecDeque<String>, started: Instant, raw: &str) {
     if log.len() >= LOG_LIMIT {
-        log.remove(0);
+        log.pop_front();
     }
     let text: String = raw.chars().take(600).collect();
-    log.push(format!("+{}ms {text}", started.elapsed().as_millis()));
+    log.push_back(format!("+{}ms {text}", started.elapsed().as_millis()));
 }
 
 /// Runs a session fed by `rx` without a Tauri app, for tools and measurements.
@@ -377,7 +385,7 @@ async fn run(
         .await
         .map_err(|error| format!("Could not start the Gemini Live session: {error}"))?;
 
-    let mut log = Vec::new();
+    let mut log = VecDeque::with_capacity(LOG_LIMIT);
     // Wait for the handshake. Audio keeps queueing on the channel meanwhile.
     let setup_deadline = Instant::now() + SETUP_TIMEOUT;
     loop {
@@ -430,6 +438,7 @@ async fn run(
     }
 
     let engine = base64::engine::general_purpose::STANDARD;
+    let mut b64_buf = String::with_capacity(4_500);
     let mut transcript = Transcript {
         smart: config.smart,
         ..Transcript::default()
@@ -438,7 +447,7 @@ async fn run(
     let mut hard_deadline = Instant::now() + Duration::from_secs(24 * 60 * 60);
     let mut quiet_deadline: Option<Instant> = None;
     let mut last_preview = String::new();
-    let mut last_committed = String::new();
+    let mut last_typed_preview = String::new();
 
     let outcome = loop {
         let quiet = quiet_deadline.unwrap_or(hard_deadline);
@@ -449,8 +458,15 @@ async fn run(
             command = rx.recv(), if !finishing => match command {
                 Some(Command::Audio(chunk)) => {
                     if chunk.is_empty() { continue; }
-                    let message = json!({ "realtimeInput": { "audio": { "data": engine.encode(&chunk), "mimeType": PCM_MIME_TYPE } } });
-                    if let Err(error) = sink.send(send(message)).await {
+                    b64_buf.clear();
+                    engine.encode_string(&chunk, &mut b64_buf);
+                    let mut frame = String::with_capacity(b64_buf.len() + 64);
+                    frame.push_str(r#"{"realtimeInput":{"audio":{"data":""#);
+                    frame.push_str(&b64_buf);
+                    frame.push_str(r#"","mimeType":""#);
+                    frame.push_str(PCM_MIME_TYPE);
+                    frame.push_str(r#""}}}"#);
+                    if let Err(error) = sink.send(Message::Text(frame.into())).await {
                         break Err(format!("Gemini Live connection failed while streaming: {error}"));
                     }
                 }
@@ -518,18 +534,31 @@ async fn run(
                         _ => {}
                     }
                 }
+                let preview = transcript.preview();
+                let mut writing_externally = false;
                 if let Some(on_commit) = &on_commit {
-                    let committed = transcript.text();
-                    if committed != last_committed {
-                        on_commit(&committed);
-                        last_committed = committed;
+                    if preview != last_typed_preview {
+                        writing_externally = on_commit(&preview);
+                        last_typed_preview = preview.clone();
                     }
                 }
                 if let Some(app) = &app {
-                    let preview = transcript.preview();
-                    if preview != last_preview {
-                        last_preview = preview.clone();
-                        let _ = app.emit("live-transcript", LivePreview { session_id: id, text: preview });
+                    // When live words are already flowing into the focused external app, keep
+                    // HushType's in-app tape clear instead of duplicating them inside HushType.
+                    let in_app_preview = if writing_externally {
+                        String::new()
+                    } else {
+                        preview
+                    };
+                    if in_app_preview != last_preview {
+                        last_preview = in_app_preview.clone();
+                        let _ = app.emit(
+                            "live-transcript",
+                            LivePreview {
+                                session_id: id,
+                                text: in_app_preview,
+                            },
+                        );
                     }
                 }
                 if done { break Ok(()); }
@@ -556,7 +585,10 @@ async fn run(
     if text.is_empty() {
         return Err("Gemini Live returned an empty transcript.".into());
     }
-    Ok(LiveOutcome { text, log })
+    Ok(LiveOutcome {
+        text,
+        log: log.into_iter().collect(),
+    })
 }
 
 /// Returns the PCM samples of a 16 kHz, mono, 16-bit WAV file, or `None` for anything else.

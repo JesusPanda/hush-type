@@ -1,6 +1,6 @@
 [package]
 name = "hush-type"
-version = "0.4.1"
+version = "0.5.0"
 description = "A private, bring-your-own-model voice dictation app"
 authors = ["HushType"]
 edition = "2021"
@@ -27,6 +27,9 @@ uuid = { version = "1", features = ["v4"] }
 tokio = { version = "1", features = ["sync", "time", "macros"] }
 tokio-tungstenite = { version = "0.26", features = ["native-tls"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Accessibility", "Win32_UI_WindowsAndMessaging"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt", "net", "time", "macros"] }

@@ -16,13 +16,14 @@ use std::{
     path::{Path, PathBuf},
     str::FromStr,
     sync::{
-        atomic::{AtomicU64, Ordering},
-        Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Mutex,
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tauri::{
+    ipc::{InvokeBody, Request},
     menu::{Menu, MenuItem},
     tray::TrayIconBuilder,
     AppHandle, Emitter, Manager, PhysicalPosition, State,
@@ -126,8 +127,14 @@ struct AppSettings {
     overlay_enabled: bool,
     #[serde(default = "default_overlay_success_duration_ms")]
     overlay_success_duration_ms: u64,
+    #[serde(default = "default_overlay_placement")]
+    overlay_placement: String,
+    #[serde(default = "default_overlay_monitor")]
+    overlay_monitor: String,
     #[serde(default)]
     overlay_position: Option<OverlayPosition>,
+    #[serde(default = "default_theme")]
+    theme: String,
     #[serde(default = "default_true")]
     check_updates_on_startup: bool,
 }
@@ -137,6 +144,19 @@ struct AppSettings {
 struct OverlayPosition {
     x: i32,
     y: i32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MonitorOption {
+    id: String,
+    name: String,
+    width: u32,
+    height: u32,
+    x: i32,
+    y: i32,
+    scale_factor: f64,
+    is_primary: bool,
 }
 
 fn default_true() -> bool {
@@ -153,6 +173,33 @@ fn default_cancel_shortcut() -> String {
 
 fn default_overlay_success_duration_ms() -> u64 {
     650
+}
+
+fn default_overlay_placement() -> String {
+    "bottom-center".into()
+}
+
+fn default_overlay_monitor() -> String {
+    "active".into()
+}
+
+fn default_theme() -> String {
+    "dark".into()
+}
+
+fn normalize_theme(value: &str) -> String {
+    match value.trim() {
+        "light" => "light".into(),
+        _ => "dark".into(),
+    }
+}
+
+fn normalize_overlay_placement(value: &str) -> String {
+    match value.trim() {
+        "center" | "top-center" | "bottom-center" | "top-left" | "top-right" | "bottom-left"
+        | "bottom-right" | "custom" => value.trim().to_string(),
+        _ => default_overlay_placement(),
+    }
 }
 
 fn groq_transcription() -> ProviderSettings {
@@ -228,7 +275,10 @@ impl Default for AppSettings {
             cancel_shortcut: default_cancel_shortcut(),
             overlay_enabled: true,
             overlay_success_duration_ms: default_overlay_success_duration_ms(),
+            overlay_placement: default_overlay_placement(),
+            overlay_monitor: default_overlay_monitor(),
             overlay_position: None,
+            theme: default_theme(),
             check_updates_on_startup: true,
         }
     }
@@ -258,6 +308,10 @@ struct OverlayPayload {
     cleanup_enabled: bool,
     #[serde(default)]
     color: String,
+    #[serde(default)]
+    draggable: bool,
+    #[serde(default)]
+    preview: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -293,17 +347,42 @@ struct ModelOption {
     name: String,
 }
 
+#[derive(Default)]
+struct CachedShortcuts {
+    cancel: Option<Shortcut>,
+    profiles: Vec<(Shortcut, String)>,
+}
+
 struct AppState {
     settings: Mutex<AppSettings>,
+    /// Serializes all `settings.json` writes so autosave and debounced overlay drags never race.
+    settings_io: Mutex<()>,
     config_dir: PathBuf,
+    http_client: reqwest::Client,
+    cached_shortcuts: Mutex<CachedShortcuts>,
+    shortcuts_synced: AtomicBool,
     update_install: tauri::async_runtime::Mutex<()>,
     /// Most recent recording, kept in memory only so templates can be tested.
-    last_audio: Mutex<Option<(Vec<u8>, String)>>,
+    last_audio: Mutex<Option<(Arc<[u8]>, String)>>,
     /// The Gemini Transcribe Live session of the dictation in progress, if any.
     live: Mutex<Option<ActiveLive>>,
     /// The session whose transcript is being awaited, so Cancel still reaches it.
-    live_finishing: Mutex<Option<(u64, std::sync::Arc<live::CancelFlag>)>>,
+    live_finishing: Mutex<Option<(u64, Arc<live::CancelFlag>)>>,
     live_counter: AtomicU64,
+    /// Suppresses `WindowEvent::Moved` persistence briefly after programmatic positioning.
+    overlay_reposition_until: Mutex<Option<Instant>>,
+    /// Debounces disk writes while dragging the overlay in custom placement mode.
+    overlay_move_seq: AtomicU64,
+    /// Cancels preview auto-hide whenever another preview or real dictation starts.
+    overlay_preview_seq: AtomicU64,
+    /// True while a real dictation owns the overlay (refuses preview interference).
+    overlay_dictation_active: AtomicBool,
+    /// True when the currently displayed overlay (dictation or preview) allows dragging.
+    overlay_draggable: AtomicBool,
+    /// Monotonic generation to cancel stale in-flight `paste_text` workers.
+    paste_generation: AtomicU64,
+    /// Serializes clipboard writes and keyboard paste chords.
+    paste_lock: Mutex<()>,
 }
 
 /// A live session plus the provider and key it started with. The fallback upload reuses them,
@@ -328,14 +407,68 @@ fn failed_recordings_dir(config_dir: &PathBuf) -> PathBuf {
     config_dir.join("failed-recordings")
 }
 
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| input.to_string())
+}
+
+fn hex_val(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn raw_request_bytes(request: &Request<'_>) -> Result<Vec<u8>, String> {
+    match request.body() {
+        InvokeBody::Raw(bytes) => Ok(bytes.clone()),
+        // Tauri's postMessage fallback delivers Uint8Array payloads as a JSON byte array.
+        InvokeBody::Json(Value::Array(items)) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                let byte = item
+                    .as_u64()
+                    .and_then(|n| u8::try_from(n).ok())
+                    .ok_or_else(|| "Expected binary byte array payload.".to_string())?;
+                out.push(byte);
+            }
+            Ok(out)
+        }
+        InvokeBody::Json(_) => Err("Expected raw binary audio payload.".into()),
+    }
+}
+
+fn request_header(request: &Request<'_>, name: &str) -> Result<String, String> {
+    let raw = request
+        .headers()
+        .get(name)
+        .ok_or_else(|| format!("Missing required IPC header: {name}"))?
+        .to_str()
+        .map_err(|_| format!("Invalid IPC header: {name}"))?;
+    Ok(percent_decode(raw))
+}
+
 /// Keeps a recording whose transcription failed so it isn't lost. Returns the saved file's path.
 #[tauri::command]
-fn save_failed_recording(
-    state: State<'_, AppState>,
-    audio: Vec<u8>,
-    mime_type: String,
-    file_stem: String,
-) -> Result<String, String> {
+fn save_failed_recording(state: State<'_, AppState>, request: Request<'_>) -> Result<String, String> {
+    let audio = raw_request_bytes(&request)?;
+    let mime_type = request_header(&request, "x-mime-type")?;
+    let file_stem = request_header(&request, "x-file-stem")?;
     let dir = failed_recordings_dir(&state.config_dir);
     fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
     let stem: String = file_stem
@@ -404,6 +537,11 @@ fn hydrate_provider(provider: &mut ProviderSettings) {
 
 fn hydrate_settings(mut settings: AppSettings) -> AppSettings {
     settings.overlay_success_duration_ms = settings.overlay_success_duration_ms.clamp(200, 2_500);
+    settings.overlay_placement = normalize_overlay_placement(&settings.overlay_placement);
+    if settings.overlay_monitor.trim().is_empty() {
+        settings.overlay_monitor = default_overlay_monitor();
+    }
+    settings.theme = normalize_theme(&settings.theme);
     for profile in &mut settings.profiles {
         hydrate_provider(&mut profile.transcription);
         hydrate_provider(&mut profile.cleanup);
@@ -453,7 +591,10 @@ fn migrate_legacy_settings(legacy: LegacySettings) -> AppSettings {
         cancel_shortcut: default_cancel_shortcut(),
         overlay_enabled: true,
         overlay_success_duration_ms: default_overlay_success_duration_ms(),
+        overlay_placement: default_overlay_placement(),
+        overlay_monitor: default_overlay_monitor(),
         overlay_position: None,
+        theme: default_theme(),
         check_updates_on_startup: true,
     })
 }
@@ -462,7 +603,15 @@ fn read_settings(config_dir: &PathBuf) -> AppSettings {
     let Some(text) = fs::read_to_string(settings_path(config_dir)).ok() else {
         return AppSettings::default();
     };
-    if let Ok(settings) = serde_json::from_str::<AppSettings>(&text) {
+    if let Ok(mut settings) = serde_json::from_str::<AppSettings>(&text) {
+        // Preserve previously dragged positions for users upgrading from versions before `overlayPlacement`.
+        if settings.overlay_position.is_some() {
+            if let Ok(raw) = serde_json::from_str::<Value>(&text) {
+                if raw.get("overlayPlacement").is_none() {
+                    settings.overlay_placement = "custom".into();
+                }
+            }
+        }
         return hydrate_settings(settings);
     }
     if let Ok(legacy) = serde_json::from_str::<LegacySettings>(&text) {
@@ -473,11 +622,18 @@ fn read_settings(config_dir: &PathBuf) -> AppSettings {
 
 fn write_settings(config_dir: &PathBuf, settings: &AppSettings) -> Result<(), String> {
     fs::create_dir_all(config_dir).map_err(|error| error.to_string())?;
-    fs::write(
-        settings_path(config_dir),
-        serde_json::to_string_pretty(settings).map_err(|error| error.to_string())?,
-    )
-    .map_err(|error| format!("Could not save settings: {error}"))
+    let payload = serde_json::to_string_pretty(settings).map_err(|error| error.to_string())?;
+    let target = settings_path(config_dir);
+    let temp = config_dir.join(format!("settings.{}.tmp", uuid::Uuid::new_v4()));
+    fs::write(&temp, &payload).map_err(|error| format!("Could not save settings: {error}"))?;
+    if fs::rename(&temp, &target).is_err() {
+        // Windows `rename` can fail when replacing an existing file; fall back safely.
+        let result = fs::write(&target, &payload)
+            .map_err(|error| format!("Could not save settings: {error}"));
+        let _ = fs::remove_file(&temp);
+        result?;
+    }
+    Ok(())
 }
 
 fn credential_exists(account: &str) -> bool {
@@ -547,14 +703,16 @@ fn settings_with_key_status(mut settings: AppSettings) -> AppSettings {
     settings
 }
 
-fn parsed_shortcuts(settings: &AppSettings) -> Result<Vec<Shortcut>, String> {
+fn parse_cached_shortcuts(settings: &AppSettings) -> Result<(Vec<Shortcut>, CachedShortcuts), String> {
     let mut shortcuts = Vec::new();
     let mut seen = HashSet::new();
+    let mut cached = CachedShortcuts::default();
     if !settings.cancel_shortcut.trim().is_empty() {
         let cancel = Shortcut::from_str(&settings.cancel_shortcut)
             .map_err(|error| format!("The cancel shortcut is invalid: {error}"))?;
         seen.insert(cancel);
         shortcuts.push(cancel);
+        cached.cancel = Some(cancel);
     }
     for profile in &settings.profiles {
         if profile.shortcut.trim().is_empty() {
@@ -569,84 +727,543 @@ fn parsed_shortcuts(settings: &AppSettings) -> Result<Vec<Shortcut>, String> {
             ));
         }
         shortcuts.push(shortcut);
+        cached.profiles.push((shortcut, profile.id.clone()));
     }
-    Ok(shortcuts)
+    Ok((shortcuts, cached))
 }
 
-fn position_overlay(window: &tauri::WebviewWindow, saved: Option<OverlayPosition>) {
-    let Ok(size) = window.outer_size() else {
+#[cfg(test)]
+fn parsed_shortcuts(settings: &AppSettings) -> Result<Vec<Shortcut>, String> {
+    parse_cached_shortcuts(settings).map(|(shortcuts, _)| shortcuts)
+}
+
+fn shortcuts_changed(previous: &AppSettings, next: &AppSettings) -> bool {
+    if previous.cancel_shortcut.trim() != next.cancel_shortcut.trim() {
+        return true;
+    }
+    if previous.profiles.len() != next.profiles.len() {
+        return true;
+    }
+    previous.profiles.iter().zip(&next.profiles).any(|(a, b)| {
+        a.id != b.id || a.shortcut.trim() != b.shortcut.trim()
+    })
+}
+
+fn friendly_monitor_name(raw_name: Option<&str>, index: usize, width: u32, height: u32, is_primary: bool) -> String {
+    let base = match raw_name.map(str::trim).filter(|n| !n.is_empty()) {
+        Some(raw) => {
+            if let Some(num) = raw.strip_prefix(r"\\.\DISPLAY") {
+                format!("Display {num}")
+            } else {
+                raw.to_string()
+            }
+        }
+        None => format!("Display {}", index + 1),
+    };
+    if is_primary {
+        format!("{base} (Primary) · {width}×{height}")
+    } else {
+        format!("{base} · {width}×{height}")
+    }
+}
+
+fn monitor_entries(window: &tauri::WebviewWindow) -> Vec<(MonitorOption, tauri::Monitor)> {
+    let Ok(monitors) = window.available_monitors() else {
+        return Vec::new();
+    };
+    let primary_pos = window
+        .primary_monitor()
+        .ok()
+        .flatten()
+        .map(|m| (*m.position(), *m.size()));
+    let mut name_counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for monitor in &monitors {
+        if let Some(name) = monitor.name().map(|n| n.trim()).filter(|n| !n.is_empty()) {
+            *name_counts.entry(name.to_string()).or_insert(0) += 1;
+        }
+    }
+    monitors
+        .into_iter()
+        .enumerate()
+        .map(|(index, monitor)| {
+            let pos = *monitor.position();
+            let size = *monitor.size();
+            let raw_name = monitor.name().map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
+            let id = match &raw_name {
+                Some(name) if name_counts.get(name).copied().unwrap_or(0) <= 1 => name.clone(),
+                Some(name) => format!("{name}@{},{}", pos.x, pos.y),
+                None => format!("display-{}@{},{}", index + 1, pos.x, pos.y),
+            };
+            let is_primary = primary_pos.is_some_and(|(p_pos, p_size)| p_pos == pos && p_size == size);
+            let name = friendly_monitor_name(raw_name.as_deref(), index, size.width, size.height, is_primary);
+            let option = MonitorOption {
+                id,
+                name,
+                width: size.width,
+                height: size.height,
+                x: pos.x,
+                y: pos.y,
+                scale_factor: monitor.scale_factor(),
+                is_primary,
+            };
+            (option, monitor)
+        })
+        .collect()
+}
+
+#[cfg(target_os = "windows")]
+fn foreground_window_center(overlay: &tauri::WebviewWindow) -> Option<(f64, f64)> {
+    #[repr(C)]
+    struct Rect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetForegroundWindow() -> isize;
+        fn GetWindowRect(hwnd: isize, rect: *mut Rect) -> i32;
+    }
+    let hwnd = unsafe { GetForegroundWindow() };
+    if hwnd == 0 {
+        return None;
+    }
+    if let Ok(overlay_hwnd) = overlay.hwnd() {
+        if overlay_hwnd.0 as isize == hwnd {
+            return None;
+        }
+    }
+    let mut rect = Rect {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    if unsafe { GetWindowRect(hwnd, &mut rect) } == 0 {
+        return None;
+    }
+    let width = rect.right - rect.left;
+    let height = rect.bottom - rect.top;
+    if width <= 0 || height <= 0 {
+        return None;
+    }
+    Some((
+        rect.left as f64 + (width as f64) / 2.0,
+        rect.top as f64 + (height as f64) / 2.0,
+    ))
+}
+
+#[cfg(not(target_os = "windows"))]
+fn foreground_window_center(_overlay: &tauri::WebviewWindow) -> Option<(f64, f64)> {
+    None
+}
+
+fn monitor_at_cursor(window: &tauri::WebviewWindow) -> Option<tauri::Monitor> {
+    let cursor = window.cursor_position().ok()?;
+    window.monitor_from_point(cursor.x, cursor.y).ok().flatten()
+}
+
+fn resolve_target_monitor(window: &tauri::WebviewWindow, monitor_pref: &str) -> Option<tauri::Monitor> {
+    match monitor_pref.trim() {
+        "" | "active" => {
+            if let Some((cx, cy)) = foreground_window_center(window) {
+                if let Ok(Some(monitor)) = window.monitor_from_point(cx, cy) {
+                    return Some(monitor);
+                }
+            }
+            monitor_at_cursor(window).or_else(|| window.primary_monitor().ok().flatten())
+        }
+        "cursor" => monitor_at_cursor(window).or_else(|| window.primary_monitor().ok().flatten()),
+        "primary" => window.primary_monitor().ok().flatten(),
+        specific => monitor_entries(window)
+            .into_iter()
+            .find(|(opt, _)| opt.id == specific)
+            .map(|(_, monitor)| monitor)
+            .or_else(|| window.primary_monitor().ok().flatten()),
+    }
+}
+
+fn compute_anchor_position(
+    area_x: i32,
+    area_y: i32,
+    area_w: u32,
+    area_h: u32,
+    win_w: u32,
+    win_h: u32,
+    scale_factor: f64,
+    placement: &str,
+) -> (i32, i32) {
+    let margin = (28.0 * scale_factor.max(1.0)).round() as u32;
+    let max_x = area_x.saturating_add(area_w.saturating_sub(win_w) as i32);
+    let max_y = area_y.saturating_add(area_h.saturating_sub(win_h) as i32);
+    let center_x = area_x.saturating_add((area_w.saturating_sub(win_w) / 2) as i32);
+    let center_y = area_y.saturating_add((area_h.saturating_sub(win_h) / 2) as i32);
+    let left_x = area_x.saturating_add(margin as i32);
+    let right_x = area_x.saturating_add(area_w.saturating_sub(win_w.saturating_add(margin)) as i32);
+    let top_y = area_y.saturating_add(margin as i32);
+    let bottom_y = area_y.saturating_add(area_h.saturating_sub(win_h.saturating_add(margin)) as i32);
+
+    let (x, y) = match placement {
+        "center" => (center_x, center_y),
+        "top-center" => (center_x, top_y),
+        "top-left" => (left_x, top_y),
+        "top-right" => (right_x, top_y),
+        "bottom-left" => (left_x, bottom_y),
+        "bottom-right" => (right_x, bottom_y),
+        _ => (center_x, bottom_y),
+    };
+    (x.clamp(area_x, max_x), y.clamp(area_y, max_y))
+}
+
+fn mark_overlay_repositioning(state: &AppState) {
+    if let Ok(mut until) = state.overlay_reposition_until.lock() {
+        *until = Some(Instant::now() + Duration::from_millis(300));
+    }
+}
+
+fn is_overlay_repositioning(state: &AppState) -> bool {
+    state
+        .overlay_reposition_until
+        .lock()
+        .ok()
+        .and_then(|until| *until)
+        .is_some_and(|deadline| Instant::now() < deadline)
+}
+
+fn position_overlay(
+    window: &tauri::WebviewWindow,
+    state: &AppState,
+    placement: &str,
+    monitor_pref: &str,
+    saved: Option<OverlayPosition>,
+) {
+    let Ok(initial_size) = window.outer_size() else {
         return;
     };
-    if let Some(saved) = saved {
-        if let Ok(monitors) = window.available_monitors() {
-            for monitor in monitors {
-                let area = monitor.work_area();
-                let right = area.position.x.saturating_add(area.size.width as i32);
-                let bottom = area.position.y.saturating_add(area.size.height as i32);
-                if saved.x >= area.position.x
-                    && saved.x < right
-                    && saved.y >= area.position.y
-                    && saved.y < bottom
-                {
-                    let max_x = area
-                        .position
-                        .x
-                        .saturating_add(area.size.width.saturating_sub(size.width) as i32);
-                    let max_y = area
-                        .position
-                        .y
-                        .saturating_add(area.size.height.saturating_sub(size.height) as i32);
-                    let x = saved.x.clamp(area.position.x, max_x);
-                    let y = saved.y.clamp(area.position.y, max_y);
-                    let _ = window.set_position(PhysicalPosition::new(x, y));
-                    return;
+    let placement = normalize_overlay_placement(placement);
+    if placement == "custom" {
+        if let Some(saved) = saved {
+            if let Ok(monitors) = window.available_monitors() {
+                for monitor in monitors {
+                    let area = monitor.work_area();
+                    let right = area.position.x.saturating_add(area.size.width as i32);
+                    let bottom = area.position.y.saturating_add(area.size.height as i32);
+                    if saved.x >= area.position.x
+                        && saved.x < right
+                        && saved.y >= area.position.y
+                        && saved.y < bottom
+                    {
+                        let max_x = area
+                            .position
+                            .x
+                            .saturating_add(area.size.width.saturating_sub(initial_size.width) as i32);
+                        let max_y = area
+                            .position
+                            .y
+                            .saturating_add(area.size.height.saturating_sub(initial_size.height) as i32);
+                        let x = saved.x.clamp(area.position.x, max_x);
+                        let y = saved.y.clamp(area.position.y, max_y);
+                        mark_overlay_repositioning(state);
+                        let _ = window.set_position(PhysicalPosition::new(x, y));
+                        return;
+                    }
                 }
             }
         }
     }
-    if let Ok(Some(monitor)) = window.primary_monitor() {
-        let area = monitor.work_area();
-        let x = area.position.x + ((area.size.width.saturating_sub(size.width)) / 2) as i32;
-        let y = area.position.y + area.size.height.saturating_sub(size.height + 28) as i32;
-        let _ = window.set_position(PhysicalPosition::new(x, y));
+
+    let Some(monitor) = resolve_target_monitor(window, monitor_pref) else {
+        return;
+    };
+    let area = monitor.work_area();
+    let scale = monitor.scale_factor();
+    let (x, y) = compute_anchor_position(
+        area.position.x,
+        area.position.y,
+        area.size.width,
+        area.size.height,
+        initial_size.width,
+        initial_size.height,
+        scale,
+        &placement,
+    );
+    mark_overlay_repositioning(state);
+    let _ = window.set_position(PhysicalPosition::new(x, y));
+
+    // Cross-DPI monitor moves can resize the overlay window; re-align once if size changed.
+    if let Ok(updated_size) = window.outer_size() {
+        if updated_size != initial_size {
+            let (nx, ny) = compute_anchor_position(
+                area.position.x,
+                area.position.y,
+                area.size.width,
+                area.size.height,
+                updated_size.width,
+                updated_size.height,
+                scale,
+                &placement,
+            );
+            mark_overlay_repositioning(state);
+            let _ = window.set_position(PhysicalPosition::new(nx, ny));
+        }
     }
+}
+
+#[cfg(target_os = "windows")]
+fn configure_overlay_non_activating(window: &tauri::WebviewWindow) {
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetWindowLongW(hwnd: isize, index: i32) -> i32;
+        fn SetWindowLongW(hwnd: isize, index: i32, new_long: i32) -> i32;
+        fn SetWindowPos(
+            hwnd: isize,
+            insert_after: isize,
+            x: i32,
+            y: i32,
+            cx: i32,
+            cy: i32,
+            flags: u32,
+        ) -> i32;
+    }
+    const GWL_EXSTYLE: i32 = -20;
+    const WS_EX_TOOLWINDOW: i32 = 0x0000_0080;
+    const WS_EX_NOACTIVATE: i32 = 0x0800_0000;
+    const HWND_TOPMOST: isize = -1;
+    const SWP_NOSIZE: u32 = 0x0001;
+    const SWP_NOMOVE: u32 = 0x0002;
+    const SWP_NOACTIVATE: u32 = 0x0010;
+    const SWP_FRAMECHANGED: u32 = 0x0020;
+    if let Ok(hwnd) = window.hwnd() {
+        let raw = hwnd.0 as isize;
+        unsafe {
+            let style = GetWindowLongW(raw, GWL_EXSTYLE);
+            let desired = style | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
+            if desired != style {
+                SetWindowLongW(raw, GWL_EXSTYLE, desired);
+            }
+            SetWindowPos(
+                raw,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn show_overlay_non_activating(window: &tauri::WebviewWindow) -> Result<(), String> {
+    #[link(name = "user32")]
+    extern "system" {
+        fn ShowWindow(hwnd: isize, cmd: i32) -> i32;
+    }
+    const SW_SHOWNOACTIVATE: i32 = 4;
+    configure_overlay_non_activating(window);
+    if let Ok(hwnd) = window.hwnd() {
+        unsafe {
+            ShowWindow(hwnd.0 as isize, SW_SHOWNOACTIVATE);
+        }
+        return Ok(());
+    }
+    window.show().map_err(|error| error.to_string())
+}
+
+#[cfg(not(target_os = "windows"))]
+fn show_overlay_non_activating(window: &tauri::WebviewWindow) -> Result<(), String> {
+    window.show().map_err(|error| error.to_string())
+}
+
+#[cfg(target_os = "windows")]
+fn hide_overlay_window(window: &tauri::WebviewWindow) -> Result<(), String> {
+    #[link(name = "user32")]
+    extern "system" {
+        fn ShowWindow(hwnd: isize, cmd: i32) -> i32;
+    }
+    const SW_HIDE: i32 = 0;
+    if let Ok(hwnd) = window.hwnd() {
+        unsafe {
+            ShowWindow(hwnd.0 as isize, SW_HIDE);
+        }
+    }
+    // Keep Tauri/Tao's internal visibility state synced without failing if Tao already thought it was hidden.
+    let _ = window.hide();
+    Ok(())
+}
+
+#[cfg(not(target_os = "windows"))]
+fn hide_overlay_window(window: &tauri::WebviewWindow) -> Result<(), String> {
+    window.hide().map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn list_monitors(app: AppHandle) -> Result<Vec<MonitorOption>, String> {
+    let window = app
+        .get_webview_window("main")
+        .or_else(|| app.get_webview_window("overlay"))
+        .ok_or_else(|| "No window is available to inspect displays.".to_string())?;
+    Ok(monitor_entries(&window)
+        .into_iter()
+        .map(|(option, _)| option)
+        .collect())
 }
 
 #[tauri::command]
 fn set_overlay(
     app: AppHandle,
     state: State<'_, AppState>,
-    payload: OverlayPayload,
+    mut payload: OverlayPayload,
 ) -> Result<(), String> {
+    // Any real dictation state cancels a pending preview hide timer and claims/releases overlay ownership.
+    state.overlay_preview_seq.fetch_add(1, Ordering::SeqCst);
+    state
+        .overlay_dictation_active
+        .store(payload.visible, Ordering::SeqCst);
     let Some(window) = app.get_webview_window("overlay") else {
         return Ok(());
     };
+    let (placement, monitor_pref, saved) = {
+        let settings = state
+            .settings
+            .lock()
+            .map_err(|_| "Settings are busy".to_string())?;
+        (
+            settings.overlay_placement.clone(),
+            settings.overlay_monitor.clone(),
+            settings.overlay_position,
+        )
+    };
+    let draggable = placement == "custom";
+    payload.draggable = draggable;
+    payload.preview = false;
+    state.overlay_draggable.store(draggable, Ordering::SeqCst);
     window
         .emit("overlay-state", payload.clone())
         .map_err(|error| error.to_string())?;
     if !payload.visible {
-        return window.hide().map_err(|error| error.to_string());
+        return hide_overlay_window(&window);
     }
-    let saved = state
-        .settings
-        .lock()
-        .map_err(|_| "Settings are busy".to_string())?
-        .overlay_position;
-    position_overlay(&window, saved);
-    window.show().map_err(|error| error.to_string())?;
+    position_overlay(&window, &state, &placement, &monitor_pref, saved);
+    show_overlay_non_activating(&window)?;
+    Ok(())
+}
+
+/// Temporarily shows the overlay at the chosen placement & screen so the user can preview it live.
+#[tauri::command]
+fn preview_overlay(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    placement: Option<String>,
+    monitor: Option<String>,
+    color: Option<String>,
+    profile_name: Option<String>,
+) -> Result<(), String> {
+    // Never interrupt or overwrite an active dictation indicator.
+    if state.overlay_dictation_active.load(Ordering::SeqCst) {
+        return Ok(());
+    }
+    let Some(window) = app.get_webview_window("overlay") else {
+        return Ok(());
+    };
+    let (saved_placement, saved_monitor, saved_pos) = {
+        let settings = state
+            .settings
+            .lock()
+            .map_err(|_| "Settings are busy".to_string())?;
+        (
+            settings.overlay_placement.clone(),
+            settings.overlay_monitor.clone(),
+            settings.overlay_position,
+        )
+    };
+    let effective_placement = placement
+        .map(|p| normalize_overlay_placement(&p))
+        .unwrap_or(saved_placement);
+    let effective_monitor = monitor
+        .filter(|m| !m.trim().is_empty())
+        .unwrap_or(saved_monitor);
+    let draggable = effective_placement == "custom";
+    state.overlay_draggable.store(draggable, Ordering::SeqCst);
+    let seq = state.overlay_preview_seq.fetch_add(1, Ordering::SeqCst) + 1;
+    let payload = OverlayPayload {
+        visible: true,
+        state: "recording".into(),
+        profile_name: profile_name.unwrap_or_else(|| "Preview".into()),
+        cleanup_enabled: false,
+        color: color.unwrap_or_default(),
+        draggable,
+        preview: true,
+    };
+    window
+        .emit("overlay-state", payload)
+        .map_err(|error| error.to_string())?;
+    position_overlay(&window, &state, &effective_placement, &effective_monitor, saved_pos);
+    show_overlay_non_activating(&window)?;
+    let app_handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(2_200)).await;
+        let state = app_handle.state::<AppState>();
+        if state.overlay_preview_seq.load(Ordering::SeqCst) == seq
+            && !state.overlay_dictation_active.load(Ordering::SeqCst)
+        {
+            if let Some(overlay) = app_handle.get_webview_window("overlay") {
+                let _ = hide_overlay_window(&overlay);
+            }
+        }
+    });
+    Ok(())
+}
+
+/// Closes a preview overlay without canceling any real dictation.
+#[tauri::command]
+fn dismiss_preview_overlay(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    state.overlay_preview_seq.fetch_add(1, Ordering::SeqCst);
+    if state.overlay_dictation_active.load(Ordering::SeqCst) {
+        return Ok(());
+    }
+    if let Some(window) = app.get_webview_window("overlay") {
+        hide_overlay_window(&window)?;
+    }
+    Ok(())
+}
+
+/// Pushes compact live microphone levels directly to the floating overlay while recording.
+#[tauri::command]
+fn emit_overlay_levels(app: AppHandle, state: State<'_, AppState>, levels: Vec<f32>) {
+    if !state.overlay_dictation_active.load(Ordering::Relaxed) {
+        return;
+    }
+    if let Some(window) = app.get_webview_window("overlay") {
+        let _ = window.emit("overlay-levels", levels);
+    }
+}
+
+/// Hides the main window to the system tray and notifies the UI so mic preview stops immediately.
+#[tauri::command]
+fn hide_main_window(app: AppHandle) -> Result<(), String> {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.emit("main-visibility", false);
+        window.hide().map_err(|error| error.to_string())?;
+    }
     Ok(())
 }
 
 #[tauri::command]
-fn start_overlay_drag(app: AppHandle) -> Result<(), String> {
+fn start_overlay_drag(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    if !state.overlay_draggable.load(Ordering::SeqCst) {
+        return Ok(());
+    }
     let Some(window) = app.get_webview_window("overlay") else {
         return Ok(());
     };
     window.start_dragging().map_err(|error| error.to_string())
 }
 
-fn register_shortcuts(app: &AppHandle, settings: &AppSettings) -> Result<(), String> {
-    let shortcuts = parsed_shortcuts(settings)?;
+fn register_shortcuts(app: &AppHandle, settings: &AppSettings) -> Result<CachedShortcuts, String> {
+    let (shortcuts, cached) = parse_cached_shortcuts(settings)?;
     app.global_shortcut()
         .unregister_all()
         .map_err(|error| format!("Could not reset global shortcuts: {error}"))?;
@@ -658,7 +1275,7 @@ fn register_shortcuts(app: &AppHandle, settings: &AppSettings) -> Result<(), Str
             ));
         }
     }
-    Ok(())
+    Ok(cached)
 }
 
 #[tauri::command]
@@ -692,15 +1309,38 @@ fn save_settings(
         }
     }
 
+    let _io_guard = state
+        .settings_io
+        .lock()
+        .map_err(|_| "Settings are busy".to_string())?;
     let previous = state
         .settings
         .lock()
         .map_err(|_| "Settings are busy".to_string())?
         .clone();
     settings.overlay_position = previous.overlay_position;
-    if let Err(error) = register_shortcuts(&app, &settings) {
-        let _ = register_shortcuts(&app, &previous);
-        return Err(error);
+    let need_shortcuts =
+        shortcuts_changed(&previous, &settings) || !state.shortcuts_synced.load(Ordering::SeqCst);
+    if need_shortcuts {
+        match register_shortcuts(&app, &settings) {
+            Ok(cached) => {
+                if let Ok(mut guard) = state.cached_shortcuts.lock() {
+                    *guard = cached;
+                }
+                state.shortcuts_synced.store(true, Ordering::SeqCst);
+            }
+            Err(error) => {
+                if let Ok(restored) = register_shortcuts(&app, &previous) {
+                    if let Ok(mut guard) = state.cached_shortcuts.lock() {
+                        *guard = restored;
+                    }
+                    state.shortcuts_synced.store(true, Ordering::SeqCst);
+                } else {
+                    state.shortcuts_synced.store(false, Ordering::SeqCst);
+                }
+                return Err(error);
+            }
+        }
     }
 
     for profile in &mut settings.profiles {
@@ -714,7 +1354,20 @@ fn save_settings(
     // The overlay window owns this value. Re-read it under the same lock used
     // for the disk write so an older settings form cannot win a move/save race.
     settings.overlay_position = current.overlay_position;
-    write_settings(&state.config_dir, &settings)?;
+    if let Err(error) = write_settings(&state.config_dir, &settings) {
+        drop(current);
+        if need_shortcuts {
+            if let Ok(restored) = register_shortcuts(&app, &previous) {
+                if let Ok(mut guard) = state.cached_shortcuts.lock() {
+                    *guard = restored;
+                }
+                state.shortcuts_synced.store(true, Ordering::SeqCst);
+            } else {
+                state.shortcuts_synced.store(false, Ordering::SeqCst);
+            }
+        }
+        return Err(error);
+    }
     *current = settings.clone();
     Ok(settings_with_key_status(settings))
 }
@@ -1422,16 +2075,15 @@ async fn list_models(
     }
     let key = key_for_request(profile, &stage, &provider, api_key)?;
     let vars = stage_vars(profile, &provider, &key, "", "");
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(30))
-        .build()
-        .map_err(|error| error.to_string())?;
     let models_url = adapters::render(
         provider.models_endpoint.trim(),
         &vars,
         adapters::Escape::Url,
     );
-    let mut request = client.get(&models_url);
+    let mut request = state
+        .http_client
+        .get(&models_url)
+        .timeout(Duration::from_secs(30));
     if provider.uses_template() {
         // Reuse the template's authentication headers (x-api-key, Ocp-Apim-Subscription-Key, …).
         for header in &provider.template.headers {
@@ -1575,44 +2227,38 @@ fn audio_extension(mime_type: &str) -> &'static str {
     }
 }
 
-fn http_client() -> Result<reqwest::Client, String> {
+fn build_http_client() -> reqwest::Client {
     reqwest::Client::builder()
         .timeout(Duration::from_secs(90))
+        .tcp_nodelay(true)
+        .pool_max_idle_per_host(4)
+        .pool_idle_timeout(Duration::from_secs(90))
         .build()
-        .map_err(|error| error.to_string())
+        .unwrap_or_else(|_| reqwest::Client::new())
 }
 
 #[tauri::command]
 async fn transcribe_audio(
     state: State<'_, AppState>,
-    audio: Vec<u8>,
-    mime_type: String,
-    profile_id: String,
+    request: Request<'_>,
 ) -> Result<TranscriptionResult, String> {
+    let audio: Arc<[u8]> = Arc::from(raw_request_bytes(&request)?);
     if audio.is_empty() {
         return Err("The recording was empty.".into());
     }
-    let settings = state
-        .settings
-        .lock()
-        .map_err(|_| "Settings are busy".to_string())?
-        .clone();
+    let mime_type = request_header(&request, "x-mime-type")?;
+    let profile_id = request_header(&request, "x-profile-id")?;
+    let profile = find_profile(&state, &profile_id)?;
     if let Ok(mut last) = state.last_audio.lock() {
-        *last = Some((audio.clone(), mime_type.clone()));
+        *last = Some((Arc::clone(&audio), mime_type.clone()));
     }
-    let profile = settings
-        .profiles
-        .iter()
-        .find(|profile| profile.id == profile_id)
-        .ok_or_else(|| "That dictation mode no longer exists.".to_string())?;
-    let client = http_client()?;
     let input = StageInput::Audio {
         bytes: &audio,
         mime_type: &mime_type,
     };
     let outcome = run_stage(
-        &client,
-        profile,
+        &state.http_client,
+        &profile,
         "transcription",
         &profile.transcription,
         input,
@@ -1624,7 +2270,7 @@ async fn transcribe_audio(
         "Transcription",
         response_path_label(&profile.transcription),
     )?;
-    finish_pipeline(&client, profile, raw_text).await
+    finish_pipeline(&state.http_client, &profile, raw_text).await
 }
 
 /// Runs the optional second model on a transcript.
@@ -1633,7 +2279,7 @@ async fn finish_pipeline(
     profile: &DictationProfile,
     raw_text: String,
 ) -> Result<TranscriptionResult, String> {
-    let final_text = if profile.cleanup_enabled {
+    let final_text = if profile.cleanup_enabled && !raw_text.trim().is_empty() {
         let outcome = run_stage(
             client,
             profile,
@@ -1693,7 +2339,10 @@ fn live_start(
         .unwrap_or(profile.paste_after_dictation && profile.type_while_speaking && !profile.cleanup_enabled)
         .then(|| std::sync::Arc::new(typer::LiveTyper::new()));
     let on_commit = typer.clone().map(|typer| -> live::CommitSink {
-        Box::new(move |text: &str| typer.set(text))
+        Box::new(move |text: &str| {
+            typer.set(text);
+            typer.is_engaged()
+        })
     });
     let handle = live::spawn(
         id,
@@ -1713,9 +2362,13 @@ fn live_start(
     Ok(id)
 }
 
-/// Queues 16 kHz, 16-bit, mono PCM for the live session.
+/// Queues 16 kHz, 16-bit, mono PCM for the live session via raw binary IPC.
 #[tauri::command]
-fn live_audio(state: State<'_, AppState>, session_id: u64, chunk: Vec<u8>) -> Result<(), String> {
+fn live_audio(state: State<'_, AppState>, request: Request<'_>) -> Result<(), String> {
+    let session_id: u64 = request_header(&request, "x-session-id")?
+        .parse()
+        .map_err(|_| "Invalid live session id.".to_string())?;
+    let chunk = raw_request_bytes(&request)?;
     let live = state
         .live
         .lock()
@@ -1755,33 +2408,38 @@ fn live_cancel(state: State<'_, AppState>, session_id: u64) {
 #[tauri::command]
 async fn live_finish(
     state: State<'_, AppState>,
-    session_id: u64,
-    audio: Vec<u8>,
-    mime_type: String,
-    profile_id: String,
+    request: Request<'_>,
 ) -> Result<TranscriptionResult, String> {
+    let session_id: u64 = request_header(&request, "x-session-id")?
+        .parse()
+        .map_err(|_| "Invalid live session id.".to_string())?;
+    let mime_type = request_header(&request, "x-mime-type")?;
+    let profile_id = request_header(&request, "x-profile-id")?;
+    let audio: Arc<[u8]> = Arc::from(raw_request_bytes(&request)?);
     if !audio.is_empty() {
         if let Ok(mut last) = state.last_audio.lock() {
-            *last = Some((audio.clone(), mime_type.clone()));
+            *last = Some((Arc::clone(&audio), mime_type.clone()));
         }
     }
-    let active = {
+    // Register `live_finishing` before dropping `live` lock so `live_cancel` can never miss the handoff.
+    let (active, cancel) = {
         let mut live = state
             .live
             .lock()
             .map_err(|_| "Live session is busy".to_string())?;
-        match live.as_ref() {
+        let taken = match live.as_ref() {
             Some(active) if active.handle.id == session_id && active.handle.profile_id == profile_id => {
                 live.take()
             }
             _ => None,
         }
-    }
-    .ok_or_else(|| "The live session has ended. Try dictating again.".to_string())?;
-    let cancel = active.handle.cancel_flag();
-    if let Ok(mut finishing) = state.live_finishing.lock() {
-        *finishing = Some((session_id, cancel.clone()));
-    }
+        .ok_or_else(|| "The live session has ended. Try dictating again.".to_string())?;
+        let cancel = taken.handle.cancel_flag();
+        if let Ok(mut finishing) = state.live_finishing.lock() {
+            *finishing = Some((session_id, cancel.clone()));
+        }
+        (taken, cancel)
+    };
     let result = finish_live_session(&state, active, &cancel, &audio, &mime_type, &profile_id).await;
     if let Ok(mut finishing) = state.live_finishing.lock() {
         if finishing.as_ref().is_some_and(|(id, _)| *id == session_id) {
@@ -1802,7 +2460,7 @@ async fn finish_live_session(
     const CANCELLED: &str = "Cancelled.";
     let ActiveLive { handle, provider, key, typer } = active;
     let profile = find_profile(state, profile_id)?;
-    let client = http_client()?;
+    let client = &state.http_client;
     let raw_text = match handle.finish().await {
         Ok(outcome) => outcome.text,
         Err(_) if cancel.is_cancelled() => return Err(CANCELLED.into()),
@@ -1811,7 +2469,7 @@ async fn finish_live_session(
             let fallback = gemini_upload_fallback(&provider);
             let input = StageInput::Audio { bytes: audio, mime_type };
             let outcome =
-                run_stage(&client, &profile, "transcription", &fallback, input, Some(key)).await;
+                run_stage(client, &profile, "transcription", &fallback, input, Some(key)).await;
             match outcome.and_then(|outcome| {
                 stage_result(outcome, "Transcription", response_path_label(&fallback))
             }) {
@@ -1827,18 +2485,18 @@ async fn finish_live_session(
     if cancel.is_cancelled() {
         return Err(CANCELLED.into());
     }
-    let mut result = finish_pipeline(&client, &profile, raw_text).await?;
+    let mut result = finish_pipeline(client, &profile, raw_text).await?;
     if let Some(typer) = typer {
         if cancel.is_cancelled() {
             return Err(CANCELLED.into());
         }
-        // Brings the typed text in line with the final transcript (the last sentence, a
-        // fallback transcript, or the second model's rewrite).
+        // Brings the typed text in line with the final transcript when an external cursor was
+        // engaged; otherwise leaves `result.typed = false` so normal fallback handling applies.
         let text = result.final_text.clone();
-        tauri::async_runtime::spawn_blocking(move || typer.finish(&text))
+        let typed = tauri::async_runtime::spawn_blocking(move || typer.finish(&text))
             .await
             .map_err(|error| format!("Could not type the transcript: {error}"))??;
-        result.typed = true;
+        result.typed = typed;
     }
     Ok(result)
 }
@@ -1866,27 +2524,18 @@ async fn test_provider(
     system_prompt: Option<String>,
     api_key: Option<String>,
 ) -> Result<ProviderTestResult, String> {
-    let settings = state
-        .settings
-        .lock()
-        .map_err(|_| "Settings are busy".to_string())?
-        .clone();
-    let mut profile = settings
-        .profiles
-        .iter()
-        .find(|profile| profile.id == profile_id)
-        .cloned()
-        .ok_or_else(|| "That mode no longer exists.".to_string())?;
+    let mut profile = find_profile(&state, &profile_id)?;
     if let Some(prompt) = system_prompt {
         profile.system_prompt = prompt;
     }
-    let client = http_client()?;
+    let client = &state.http_client;
     let (outcome, input) = if stage == "transcription" {
         let (audio, mime_type) = state
             .last_audio
             .lock()
             .map_err(|_| "Recorder cache is busy".to_string())?
-            .clone()
+            .as_ref()
+            .map(|(bytes, mime)| (Arc::clone(bytes), mime.clone()))
             .ok_or("Record one dictation first (it can fail) — the test re-sends your most recent recording.")?;
         let input = format!(
             "Most recent recording · {} KB · {mime_type}",
@@ -1896,11 +2545,11 @@ async fn test_provider(
             bytes: &audio,
             mime_type: &mime_type,
         };
-        let outcome = run_stage(&client, &profile, &stage, &provider, stage_input, api_key).await?;
+        let outcome = run_stage(client, &profile, &stage, &provider, stage_input, api_key).await?;
         (outcome, input)
     } else {
         let input = StageInput::Text(TEST_CLEANUP_TEXT);
-        let outcome = run_stage(&client, &profile, &stage, &provider, input, api_key).await?;
+        let outcome = run_stage(client, &profile, &stage, &provider, input, api_key).await?;
         (outcome, format!("Sample text: “{TEST_CLEANUP_TEXT}”"))
     };
     let ok = (200..300).contains(&outcome.status) && outcome.text.is_some();
@@ -1913,30 +2562,64 @@ async fn test_provider(
     })
 }
 
+/// Cancels any pending `paste_text` worker so a canceled dictation never pastes later.
 #[tauri::command]
-fn paste_text(text: String) -> Result<(), String> {
-    let mut clipboard = arboard::Clipboard::new()
-        .map_err(|error| format!("Could not open the clipboard: {error}"))?;
-    clipboard
-        .set_text(text)
-        .map_err(|error| format!("Could not copy the transcript: {error}"))?;
-    thread::sleep(Duration::from_millis(85));
-    let mut enigo = Enigo::new(&EnigoSettings::default())
-        .map_err(|error| format!("Could not control the keyboard: {error}"))?;
-    #[cfg(target_os = "macos")]
-    let modifier = Key::Meta;
-    #[cfg(not(target_os = "macos"))]
-    let modifier = Key::Control;
-    enigo
-        .key(modifier, Direction::Press)
-        .map_err(|error| error.to_string())?;
-    enigo
-        .key(Key::Unicode('v'), Direction::Click)
-        .map_err(|error| error.to_string())?;
-    enigo
-        .key(modifier, Direction::Release)
-        .map_err(|error| error.to_string())?;
-    Ok(())
+fn cancel_paste(state: State<'_, AppState>) {
+    state.paste_generation.fetch_add(1, Ordering::SeqCst);
+}
+
+#[tauri::command]
+async fn paste_text(app: AppHandle, state: State<'_, AppState>, text: String) -> Result<(), String> {
+    let gen = state.paste_generation.fetch_add(1, Ordering::SeqCst) + 1;
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let _paste_guard = state
+            .paste_lock
+            .lock()
+            .map_err(|_| "Paste queue is busy.".to_string())?;
+        if state.paste_generation.load(Ordering::SeqCst) != gen {
+            return Ok(());
+        }
+        // Wait for any held dictation hotkey modifiers so Ctrl/Cmd+V isn't turned into another shortcut.
+        let released = typer::wait_for_modifiers_released(Duration::from_millis(1_000));
+        if state.paste_generation.load(Ordering::SeqCst) != gen {
+            return Ok(());
+        }
+        let mut clipboard = arboard::Clipboard::new()
+            .map_err(|error| format!("Could not open the clipboard: {error}"))?;
+        clipboard
+            .set_text(text)
+            .map_err(|error| format!("Could not copy the transcript: {error}"))?;
+        // Only press Ctrl/Cmd+V when an external app (not HushType itself or the desktop) is focused.
+        if !typer::is_external_paste_target() {
+            return Ok(());
+        }
+        if !released {
+            return Err("Modifier keys stayed held, so the transcript was copied to your clipboard instead of pasted.".into());
+        }
+        thread::sleep(Duration::from_millis(45));
+        if state.paste_generation.load(Ordering::SeqCst) != gen {
+            return Ok(());
+        }
+        let mut enigo = Enigo::new(&EnigoSettings::default())
+            .map_err(|error| format!("Could not control the keyboard: {error}"))?;
+        #[cfg(target_os = "macos")]
+        let modifier = Key::Meta;
+        #[cfg(not(target_os = "macos"))]
+        let modifier = Key::Control;
+        enigo
+            .key(modifier, Direction::Press)
+            .map_err(|error| error.to_string())?;
+        enigo
+            .key(Key::Unicode('v'), Direction::Click)
+            .map_err(|error| error.to_string())?;
+        enigo
+            .key(modifier, Direction::Release)
+            .map_err(|error| error.to_string())?;
+        Ok(())
+    })
+    .await
+    .map_err(|error| format!("Could not paste the transcript: {error}"))?
 }
 
 #[derive(Debug, Serialize)]
@@ -2112,14 +2795,10 @@ fn open_url_in_browser(url: &str) -> Result<(), String> {
         .map_err(|error| format!("Could not open the browser: {error}"))
 }
 
-#[tauri::command]
-async fn check_for_updates() -> Result<UpdateInfo, String> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(15))
-        .build()
-        .map_err(|error| error.to_string())?;
+async fn check_for_updates_with_client(client: &reqwest::Client) -> Result<UpdateInfo, String> {
     let response = client
         .get(GITHUB_RELEASES_LATEST_API)
+        .timeout(Duration::from_secs(15))
         .header("User-Agent", format!("HushType/{APP_VERSION}"))
         .header("Accept", "application/vnd.github+json")
         .send()
@@ -2154,6 +2833,11 @@ async fn check_for_updates() -> Result<UpdateInfo, String> {
         std::env::consts::OS,
         std::env::consts::ARCH,
     )
+}
+
+#[tauri::command]
+async fn check_for_updates(state: State<'_, AppState>) -> Result<UpdateInfo, String> {
+    check_for_updates_with_client(&state.http_client).await
 }
 
 async fn download_installer(url: &str, dest: &Path) -> Result<(), String> {
@@ -2254,7 +2938,7 @@ async fn install_update(
         .update_install
         .try_lock()
         .map_err(|_| "An update is already downloading.".to_string())?;
-    let update = check_for_updates().await?;
+    let update = check_for_updates_with_client(&state.http_client).await?;
     if !update.update_available || update.latest_version != expected_version {
         return Err("The latest release has changed. Check for updates again.".into());
     }
@@ -2296,21 +2980,19 @@ pub fn run() {
                     if event.state() != ShortcutState::Pressed {
                         return;
                     }
-                    let settings = app
-                        .state::<AppState>()
-                        .settings
-                        .lock()
-                        .expect("settings lock")
-                        .clone();
-                    if Shortcut::from_str(&settings.cancel_shortcut).ok().as_ref() == Some(shortcut)
-                    {
+                    let state = app.state::<AppState>();
+                    let Ok(cached) = state.cached_shortcuts.lock() else {
+                        return;
+                    };
+                    if cached.cancel.as_ref() == Some(shortcut) {
+                        drop(cached);
                         let _ = app.emit("dictation-cancel", ());
                         return;
                     }
-                    if let Some(profile) = settings.profiles.iter().find(|profile| {
-                        Shortcut::from_str(&profile.shortcut).ok().as_ref() == Some(shortcut)
-                    }) {
-                        let _ = app.emit("dictation-shortcut", profile.id.clone());
+                    if let Some((_, profile_id)) = cached.profiles.iter().find(|(s, _)| s == shortcut) {
+                        let profile_id = profile_id.clone();
+                        drop(cached);
+                        let _ = app.emit("dictation-shortcut", profile_id);
                     }
                 })
                 .build(),
@@ -2326,18 +3008,33 @@ pub fn run() {
                 );
                 migrate_legacy_credential(LEGACY_CLEANUP_KEY, "cleanup", &profile.cleanup);
             }
+            let (cached_shortcuts, shortcuts_synced) = match register_shortcuts(&app.handle(), &settings) {
+                Ok(cached) => (cached, true),
+                Err(error) => {
+                    eprintln!("{error}");
+                    (CachedShortcuts::default(), false)
+                }
+            };
             app.manage(AppState {
                 settings: Mutex::new(settings.clone()),
+                settings_io: Mutex::new(()),
                 config_dir,
+                http_client: build_http_client(),
+                cached_shortcuts: Mutex::new(cached_shortcuts),
+                shortcuts_synced: AtomicBool::new(shortcuts_synced),
                 last_audio: Mutex::new(None),
                 live: Mutex::new(None),
                 live_finishing: Mutex::new(None),
                 live_counter: AtomicU64::new(0),
+                overlay_reposition_until: Mutex::new(None),
+                overlay_move_seq: AtomicU64::new(0),
+                overlay_preview_seq: AtomicU64::new(0),
+                overlay_dictation_active: AtomicBool::new(false),
+                overlay_draggable: AtomicBool::new(settings.overlay_placement == "custom"),
+                paste_generation: AtomicU64::new(0),
+                paste_lock: Mutex::new(()),
                 update_install: tauri::async_runtime::Mutex::new(()),
             });
-            if let Err(error) = register_shortcuts(&app.handle(), &settings) {
-                eprintln!("{error}");
-            }
 
             let show = MenuItem::with_id(app, "show", "Open HushType", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "Quit HushType", true, None::<&str>)?;
@@ -2353,6 +3050,7 @@ pub fn run() {
                         if let Some(window) = app.get_webview_window("main") {
                             let _ = window.show();
                             let _ = window.set_focus();
+                            let _ = window.emit("main-visibility", true);
                         }
                     }
                     "quit" => app.exit(0),
@@ -2360,6 +3058,10 @@ pub fn run() {
                 })
                 .build(app)?;
 
+            #[cfg(target_os = "windows")]
+            if let Some(overlay) = app.get_webview_window("overlay") {
+                configure_overlay_non_activating(&overlay);
+            }
             #[cfg(target_os = "macos")]
             if let Some(overlay) = app.get_webview_window("overlay") {
                 // Ensure NSWindow and WKWebView under-page backgrounds stay transparent on macOS.
@@ -2383,7 +3085,13 @@ pub fn run() {
             live_cancel,
             test_provider,
             paste_text,
+            cancel_paste,
+            list_monitors,
             set_overlay,
+            preview_overlay,
+            dismiss_preview_overlay,
+            emit_overlay_levels,
+            hide_main_window,
             start_overlay_drag,
             check_for_updates,
             install_update,
@@ -2398,23 +3106,58 @@ pub fn run() {
                 match event {
                     tauri::WindowEvent::Moved(position) if label == "overlay" => {
                         let state = app.state::<AppState>();
-                        let saved = {
+                        if is_overlay_repositioning(&state)
+                            || !state.overlay_draggable.load(Ordering::SeqCst)
+                        {
+                            return;
+                        }
+                        let next = OverlayPosition {
+                            x: position.x,
+                            y: position.y,
+                        };
+                        let should_persist = {
                             let Ok(mut settings) = state.settings.lock() else {
                                 return;
                             };
-                            settings.overlay_position = Some(OverlayPosition {
-                                x: position.x,
-                                y: position.y,
-                            });
-                            settings.clone()
+                            if settings.overlay_position == Some(next) {
+                                false
+                            } else {
+                                settings.overlay_position = Some(next);
+                                true
+                            }
                         };
-                        if let Err(error) = write_settings(&state.config_dir, &saved) {
-                            eprintln!("{error}");
+                        if should_persist {
+                            let seq = state.overlay_move_seq.fetch_add(1, Ordering::SeqCst) + 1;
+                            let app_handle = app.clone();
+                            tauri::async_runtime::spawn(async move {
+                                tokio::time::sleep(Duration::from_millis(350)).await;
+                                let state = app_handle.state::<AppState>();
+                                let _io_guard = match state.settings_io.lock() {
+                                    Ok(guard) => guard,
+                                    Err(_) => return,
+                                };
+                                if state.overlay_move_seq.load(Ordering::SeqCst) != seq {
+                                    return;
+                                }
+                                let snapshot = match state.settings.lock() {
+                                    Ok(settings) => settings.clone(),
+                                    Err(_) => return,
+                                };
+                                if let Err(error) = write_settings(&state.config_dir, &snapshot) {
+                                    eprintln!("{error}");
+                                }
+                                if let Some(pos) = snapshot.overlay_position {
+                                    if let Some(main) = app_handle.get_webview_window("main") {
+                                        let _ = main.emit("overlay-position", pos);
+                                    }
+                                }
+                            });
                         }
                     }
                     tauri::WindowEvent::CloseRequested { api, .. } if label == "main" => {
                         api.prevent_close();
                         if let Some(window) = app.get_webview_window("main") {
+                            let _ = window.emit("main-visibility", false);
                             let _ = window.hide();
                         }
                     }
@@ -2996,5 +3739,54 @@ mod tests {
         assert_eq!(safe_update_filename("."), None);
         assert_eq!(safe_update_filename(""), None);
         assert_eq!(safe_update_filename("   "), None);
+    }
+
+    #[test]
+    fn overlay_anchor_positions_respect_bounds_and_dpi() {
+        // 1920x1040 work area at (0,0), 112x64 overlay, 1.0 scale => 28px margin
+        assert_eq!(
+            compute_anchor_position(0, 0, 1920, 1040, 112, 64, 1.0, "center"),
+            (904, 488)
+        );
+        assert_eq!(
+            compute_anchor_position(0, 0, 1920, 1040, 112, 64, 1.0, "bottom-center"),
+            (904, 948)
+        );
+        assert_eq!(
+            compute_anchor_position(0, 0, 1920, 1040, 112, 64, 1.0, "top-center"),
+            (904, 28)
+        );
+        assert_eq!(
+            compute_anchor_position(0, 0, 1920, 1040, 112, 64, 1.0, "top-left"),
+            (28, 28)
+        );
+        assert_eq!(
+            compute_anchor_position(0, 0, 1920, 1040, 112, 64, 1.0, "top-right"),
+            (1780, 28)
+        );
+        assert_eq!(
+            compute_anchor_position(0, 0, 1920, 1040, 112, 64, 1.0, "bottom-left"),
+            (28, 948)
+        );
+        assert_eq!(
+            compute_anchor_position(0, 0, 1920, 1040, 112, 64, 1.0, "bottom-right"),
+            (1780, 948)
+        );
+        // Secondary monitor to the left (negative origin) at 2x DPI => 56px margin
+        assert_eq!(
+            compute_anchor_position(-2560, 0, 2560, 1400, 224, 128, 2.0, "center"),
+            (-1392, 636)
+        );
+        assert_eq!(
+            compute_anchor_position(-2560, 0, 2560, 1400, 224, 128, 2.0, "top-left"),
+            (-2504, 56)
+        );
+    }
+
+    #[test]
+    fn percent_decode_handles_encoded_headers() {
+        assert_eq!(percent_decode("audio%2Fwebm%3Bcodecs%3Dopus"), "audio/webm;codecs=opus");
+        assert_eq!(percent_decode("polish"), "polish");
+        assert_eq!(percent_decode("bad%ZZvalue"), "bad%ZZvalue");
     }
 }

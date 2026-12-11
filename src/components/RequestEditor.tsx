@@ -39,10 +39,10 @@ export function KeyValueEditor({ items, onChange, keyPlaceholder, valuePlacehold
           <input className="kv-key" value={item.key} placeholder={keyPlaceholder} onChange={(event) => update(index, { key: event.target.value })} />
           {/* Always a textarea so values like JSON definitions can grow without losing focus. */}
           <textarea className="kv-value" spellCheck={false} rows={Math.min(16, item.value.split("\n").length)} value={item.value} placeholder={valuePlaceholder} onChange={(event) => update(index, { value: event.target.value })} />
-          <button type="button" onClick={() => onChange(items.filter((_, current) => current !== index))} title="Remove"><X size={13} /></button>
+          <button type="button" className="icon-btn" onClick={() => onChange(items.filter((_, current) => current !== index))} title="Remove" aria-label="Remove"><X size={13} /></button>
         </div>
       ))}
-      <button type="button" className="kv-add" onClick={() => onChange([...items, { key: "", value: "" }])}><Plus size={12} /> {addLabel}</button>
+      <button type="button" className="text-btn kv-add" onClick={() => onChange([...items, { key: "", value: "" }])}><Plus size={12} /> {addLabel}</button>
     </div>
   );
 }
@@ -139,17 +139,17 @@ export function TemplateEditor({ provider, stage, onChange, onDetectedKey }: Tem
           {editedPreset && <option value="__edited" disabled>{editedPreset.label} (edited)</option>}
           {presets.map((preset) => <option value={preset.id} key={preset.id}>{preset.label}</option>)}
         </select><ChevronDown size={14} /></div>
-        <button type="button" className={`curl-button ${curlOpen ? "active" : ""}`} onClick={() => setCurlOpen(!curlOpen)}><ClipboardPaste size={13} /> Import from cURL</button>
+        <button type="button" className={`btn small curl-button ${curlOpen ? "is-down" : ""}`} onClick={() => setCurlOpen(!curlOpen)}><ClipboardPaste size={13} /> Import from cURL</button>
       </div>
       {curlOpen && (
         <div className="curl-import">
           <span>Paste the cURL example from the API's documentation. Your key is detected, stored securely, and replaced with <code>{"{{api_key}}"}</code>; the audio file becomes <code>{"{{audio}}"}</code>.</span>
           <textarea className="code" rows={7} spellCheck={false} value={curl} onChange={(event) => setCurl(event.target.value)} placeholder={"curl --location 'https://…' \\\n  --header 'Authorization: Bearer $API_KEY' \\\n  --form 'file=@\"audio.wav\"' \\\n  --form 'model=…'"} />
           {importError && <div className="models-message error">{importError}</div>}
-          <div className="curl-actions"><button type="button" onClick={() => setCurlOpen(false)}>Cancel</button><button type="button" className="primary" onClick={runImport} disabled={!curl.trim()}>Convert to request</button></div>
+          <div className="curl-actions"><button type="button" className="btn small" onClick={() => setCurlOpen(false)}>Cancel</button><button type="button" className="btn small primary" onClick={runImport} disabled={!curl.trim()}>Convert to request</button></div>
         </div>
       )}
-      {notes.length > 0 && <ul className="template-notes">{notes.map((note) => <li key={note}>{note}</li>)}<button type="button" onClick={() => setNotes([])} title="Dismiss"><X size={12} /></button></ul>}
+      {notes.length > 0 && <ul className="template-notes">{notes.map((note) => <li key={note}>{note}</li>)}<button type="button" className="icon-btn" onClick={() => setNotes([])} title="Dismiss" aria-label="Dismiss"><X size={12} /></button></ul>}
 
       <div className="form-grid">
         <label><span>Method</span><div className="select-wrap"><select value={template.method} onChange={(event) => setTemplate({ method: event.target.value })}>{["POST", "PUT", "PATCH", "GET"].map((method) => <option key={method}>{method}</option>)}</select><ChevronDown size={15} /></div></label>
@@ -212,14 +212,14 @@ export function TestPanel({ profileId, stage, provider, systemPrompt }: { profil
     <div className="test-panel">
       <div className="test-panel-heading">
         <div><strong>Test this stage</strong><small>{stage === "transcription" ? "Re-sends your most recent recording using the settings above." : "Sends a short sample transcript with this mode's instruction."}</small></div>
-        <button type="button" onClick={() => void run()} disabled={state === "running"}>{state === "running" ? <span className="spinner small" /> : <FlaskConical size={13} />} Run test</button>
+        <button type="button" className="btn small" onClick={() => void run()} disabled={state === "running"}>{state === "running" ? <span className="spinner" /> : <FlaskConical size={13} />} Run test</button>
       </div>
       {state === "error" && <div className="models-message error">{error}</div>}
       {state === "done" && result && (
         <div className={`test-result ${result.ok ? "ok" : "failed"}`}>
           <div className="test-result-meta"><span className="status-chip">HTTP {result.status}</span><span>{result.input}</span></div>
           {result.text ? <p className="test-text">{result.text}</p> : <p className="test-text muted">No text was extracted. Compare the response path with the raw response below.</p>}
-          <button type="button" className="raw-toggle" onClick={() => setShowRaw(!showRaw)}>{showRaw ? "Hide" : "Show"} raw response</button>
+          <button type="button" className="text-btn raw-toggle" onClick={() => setShowRaw(!showRaw)}>{showRaw ? "Hide" : "Show"} raw response</button>
           {showRaw && <pre className="raw-response">{prettyJson(result.raw)}</pre>}
         </div>
       )}
