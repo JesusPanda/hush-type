@@ -1,6 +1,7 @@
 mod adapters;
 #[doc(hidden)]
 pub mod live;
+mod typer;
 
 use adapters::{KeyValue, RequestTemplate, Vars};
 use enigo::{Direction, Enigo, Key, Keyboard, Settings as EnigoSettings};
@@ -99,6 +100,10 @@ struct DictationProfile {
     transcription_prompt: String,
     system_prompt: String,
     paste_after_dictation: bool,
+    /// With a Gemini Transcribe Live engine, type each finished sentence into the focused app
+    /// while still speaking, instead of pasting everything at the end.
+    #[serde(default = "default_true")]
+    type_while_speaking: bool,
     #[serde(default = "default_true")]
     trim_silence: bool,
     #[serde(default = "default_silence_threshold")]
@@ -199,6 +204,7 @@ fn default_profile(
         transcription_prompt: String::new(),
         system_prompt: DEFAULT_SYSTEM_PROMPT.trim().into(),
         paste_after_dictation: true,
+        type_while_speaking: true,
         trim_silence: true,
         silence_threshold_db: default_silence_threshold(),
         color: String::new(),
@@ -277,6 +283,8 @@ struct HistoryItem {
 struct TranscriptionResult {
     raw_text: String,
     final_text: String,
+    /// The final text is already in the focused app, so it must not be pasted again.
+    typed: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -304,6 +312,8 @@ struct ActiveLive {
     handle: live::LiveHandle,
     provider: ProviderSettings,
     key: String,
+    /// Types finished sentences into the focused app while the user speaks.
+    typer: Option<std::sync::Arc<typer::LiveTyper>>,
 }
 
 fn settings_path(config_dir: &PathBuf) -> PathBuf {
@@ -426,6 +436,7 @@ fn migrate_legacy_settings(legacy: LegacySettings) -> AppSettings {
         transcription_prompt: legacy.prompt,
         system_prompt: legacy.cleanup_prompt,
         paste_after_dictation: legacy.paste_after_dictation,
+        type_while_speaking: true,
         trim_silence: true,
         silence_threshold_db: default_silence_threshold(),
         color: String::new(),
@@ -997,6 +1008,9 @@ fn live_config(profile: &DictationProfile, provider: &ProviderSettings, key: &st
         language_codes: if locale.is_empty() { Vec::new() } else { vec![locale] },
         vocabulary: vocabulary_terms(&vars["prompt"]),
         extra,
+        // Pauses finalize sentences mid-dictation (for typing as you speak) and the last
+        // segment arrives sooner after finishing than with one manual turn.
+        auto_activity: true,
     }
 }
 
@@ -1031,7 +1045,12 @@ async fn send_gemini_live_clip(
             text,
         ));
     };
-    match live::transcribe_pcm(live_config(profile, provider, key), pcm).await {
+    // A recording sent all at once has no real pauses to wait for: use one manual turn.
+    let config = live::LiveConfig {
+        auto_activity: false,
+        ..live_config(profile, provider, key)
+    };
+    match live::transcribe_pcm(config, pcm).await {
         Ok(outcome) => Ok((
             adapters::HttpOutcome {
                 status: 200,
@@ -1635,6 +1654,7 @@ async fn finish_pipeline(
     Ok(TranscriptionResult {
         raw_text,
         final_text,
+        typed: false,
     })
 }
 
@@ -1652,13 +1672,15 @@ fn find_profile(state: &AppState, profile_id: &str) -> Result<DictationProfile, 
 
 /// Opens a Gemini Transcribe Live session for a dictation that is starting. Returns its id.
 /// `provider` is the speech settings the window is showing, which may be newer than the saved
-/// ones when the user starts dictating right after switching engines.
+/// ones when the user starts dictating right after switching engines. With `type_live`, finished
+/// sentences are typed into the focused app while the user is still speaking.
 #[tauri::command]
 fn live_start(
     app: AppHandle,
     state: State<'_, AppState>,
     profile_id: String,
     provider: Option<ProviderSettings>,
+    type_live: Option<bool>,
 ) -> Result<u64, String> {
     let profile = find_profile(&state, &profile_id)?;
     let provider = provider.unwrap_or_else(|| profile.transcription.clone());
@@ -1667,12 +1689,24 @@ fn live_start(
     }
     let key = key_for_request(&profile, "transcription", &provider, None)?;
     let id = state.live_counter.fetch_add(1, Ordering::Relaxed) + 1;
-    let handle = live::spawn(id, profile_id, live_config(&profile, &provider, &key), Some(app));
+    let typer = type_live
+        .unwrap_or(profile.paste_after_dictation && profile.type_while_speaking && !profile.cleanup_enabled)
+        .then(|| std::sync::Arc::new(typer::LiveTyper::new()));
+    let on_commit = typer.clone().map(|typer| -> live::CommitSink {
+        Box::new(move |text: &str| typer.set(text))
+    });
+    let handle = live::spawn(
+        id,
+        profile_id,
+        live_config(&profile, &provider, &key),
+        Some(app),
+        on_commit,
+    );
     let previous = state
         .live
         .lock()
         .map_err(|_| "Live session is busy".to_string())?
-        .replace(ActiveLive { handle, provider, key });
+        .replace(ActiveLive { handle, provider, key, typer });
     if let Some(previous) = previous {
         previous.handle.cancel();
     }
@@ -1766,7 +1800,7 @@ async fn finish_live_session(
     profile_id: &str,
 ) -> Result<TranscriptionResult, String> {
     const CANCELLED: &str = "Cancelled.";
-    let ActiveLive { handle, provider, key } = active;
+    let ActiveLive { handle, provider, key, typer } = active;
     let profile = find_profile(state, profile_id)?;
     let client = http_client()?;
     let raw_text = match handle.finish().await {
@@ -1793,7 +1827,20 @@ async fn finish_live_session(
     if cancel.is_cancelled() {
         return Err(CANCELLED.into());
     }
-    finish_pipeline(&client, &profile, raw_text).await
+    let mut result = finish_pipeline(&client, &profile, raw_text).await?;
+    if let Some(typer) = typer {
+        if cancel.is_cancelled() {
+            return Err(CANCELLED.into());
+        }
+        // Brings the typed text in line with the final transcript (the last sentence, a
+        // fallback transcript, or the second model's rewrite).
+        let text = result.final_text.clone();
+        tauri::async_runtime::spawn_blocking(move || typer.finish(&text))
+            .await
+            .map_err(|error| format!("Could not type the transcript: {error}"))??;
+        result.typed = true;
+    }
+    Ok(result)
 }
 
 #[derive(Debug, Serialize)]

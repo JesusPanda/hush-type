@@ -2,8 +2,10 @@
 //!
 //! A session is opened when recording starts. Audio chunks are queued on a channel. While the
 //! WebSocket is still connecting they wait in the queue, so the first words are never clipped.
-//! Turn boundaries are manual: starting a dictation sends `activityStart` and finishing it sends
-//! `activityEnd`. That matches hotkey dictation and is what Smart mode recommends.
+//! With automatic activity detection, Google finalizes a segment at each pause, so finished
+//! sentences arrive while the user is still talking and can be typed into the focused app. With
+//! manual turns, starting a dictation sends `activityStart` and finishing it sends `activityEnd`,
+//! and the transcript only arrives at the end.
 
 use base64::Engine;
 use futures_util::{SinkExt, StreamExt};
@@ -25,10 +27,13 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const SETUP_TIMEOUT: Duration = Duration::from_secs(15);
 /// The longest wait for the final transcript after the hotkey is released.
 const FINAL_TIMEOUT: Duration = Duration::from_secs(12);
-/// After the turn ends, a final transcript followed by this much silence from the server means done.
-const QUIET_AFTER_FINAL: Duration = Duration::from_millis(600);
-/// After the turn ends, any other message (or none) followed by this much silence means done when text exists.
-const QUIET_AFTER_OTHER: Duration = Duration::from_millis(1_500);
+/// With automatic turns, a final transcript after finishing, then this much silence, means done.
+/// (Gemini does not send `turnComplete` for transcription-only sessions.)
+const QUIET_AFTER_FINAL: Duration = Duration::from_millis(250);
+/// After finishing with nothing pending (no interim text), this much silence means done.
+const QUIET_WHEN_SETTLED: Duration = Duration::from_millis(700);
+/// After finishing while words are still pending, wait this long for their final transcript.
+const QUIET_WHILE_PENDING: Duration = Duration::from_millis(1_500);
 /// Server messages kept for the test panel's raw response view.
 const LOG_LIMIT: usize = 40;
 
@@ -43,7 +48,13 @@ pub struct LiveConfig {
     pub vocabulary: Vec<String>,
     /// `(path, value)` pairs merged into the setup message, e.g. `setup.inputAudioTranscription.sourceText`.
     pub extra: Vec<(String, Value)>,
+    /// Let Google detect pauses (automatic activity detection) instead of one manual turn per
+    /// dictation. Pauses then finalize segments while the user is still speaking.
+    pub auto_activity: bool,
 }
+
+/// Receives the committed transcript (final segments only) every time it changes.
+pub type CommitSink = Box<dyn Fn(&str) + Send + Sync>;
 
 pub enum Command {
     Audio(Vec<u8>),
@@ -140,6 +151,7 @@ pub fn spawn(
     profile_id: String,
     config: LiveConfig,
     app: Option<AppHandle>,
+    on_commit: Option<CommitSink>,
 ) -> LiveHandle {
     let (tx, rx) = mpsc::unbounded_channel();
     let (result_tx, result_rx) = oneshot::channel();
@@ -147,7 +159,7 @@ pub fn spawn(
     let task_cancel = cancel.clone();
     tauri::async_runtime::spawn(async move {
         let key = config.api_key.clone();
-        let outcome = run(id, config, rx, app, task_cancel)
+        let outcome = run(id, config, rx, app, on_commit, task_cancel)
             .await
             .map_err(|error| sanitize(&error, &key));
         let _ = result_tx.send(outcome);
@@ -171,7 +183,7 @@ pub async fn transcribe_pcm(config: LiveConfig, pcm: &[u8]) -> Result<LiveOutcom
     let _ = tx.send(Command::Finish);
     let key = config.api_key.clone();
     let cancel = std::sync::Arc::new(CancelFlag::default());
-    match timeout(FINAL_TIMEOUT + Duration::from_secs(20), run(0, config, rx, None, cancel)).await {
+    match timeout(FINAL_TIMEOUT + Duration::from_secs(20), run(0, config, rx, None, None, cancel)).await {
         Ok(outcome) => outcome.map_err(|error| sanitize(&error, &key)),
         Err(_) => Err("Gemini Live did not return a transcript in time.".into()),
     }
@@ -196,7 +208,7 @@ pub fn setup_message(config: &LiveConfig) -> Value {
             "model": model,
             "generationConfig": { "responseModalities": ["TEXT"] },
             "inputAudioTranscription": transcription,
-            "realtimeInputConfig": { "automaticActivityDetection": { "disabled": true } },
+            "realtimeInputConfig": { "automaticActivityDetection": { "disabled": !config.auto_activity } },
         }
     });
     for (path, value) in &config.extra {
@@ -321,11 +333,23 @@ fn close_reason(frame: Option<&tokio_tungstenite::tungstenite::protocol::CloseFr
     }
 }
 
-fn remember(log: &mut Vec<String>, raw: &str) {
+fn remember(log: &mut Vec<String>, started: Instant, raw: &str) {
     if log.len() >= LOG_LIMIT {
         log.remove(0);
     }
-    log.push(raw.chars().take(600).collect());
+    let text: String = raw.chars().take(600).collect();
+    log.push(format!("+{}ms {text}", started.elapsed().as_millis()));
+}
+
+/// Runs a session fed by `rx` without a Tauri app, for tools and measurements.
+pub async fn run_session(
+    config: LiveConfig,
+    rx: mpsc::UnboundedReceiver<Command>,
+) -> Result<LiveOutcome, String> {
+    let key = config.api_key.clone();
+    run(0, config, rx, None, None, std::sync::Arc::new(CancelFlag::default()))
+        .await
+        .map_err(|error| sanitize(&error, &key))
 }
 
 async fn run(
@@ -333,9 +357,11 @@ async fn run(
     config: LiveConfig,
     mut rx: mpsc::UnboundedReceiver<Command>,
     app: Option<AppHandle>,
+    on_commit: Option<CommitSink>,
     cancel: std::sync::Arc<CancelFlag>,
 ) -> Result<LiveOutcome, String> {
     const CANCELLED: &str = "Cancelled.";
+    let started = Instant::now();
     let connect = timeout(CONNECT_TIMEOUT, tokio_tungstenite::connect_async(socket_url(&config)));
     let (socket, _) = tokio::select! {
         biased;
@@ -366,7 +392,7 @@ async fn run(
         };
         match message {
             Some(Ok(Message::Text(text))) => {
-                remember(&mut log, text.as_str());
+                remember(&mut log, started, text.as_str());
                 if parse_server_message(text.as_str())?
                     .iter()
                     .any(|event| matches!(event, Event::SetupComplete))
@@ -376,7 +402,7 @@ async fn run(
             }
             Some(Ok(Message::Binary(bytes))) => {
                 let text = String::from_utf8_lossy(&bytes).to_string();
-                remember(&mut log, &text);
+                remember(&mut log, started, &text);
                 if parse_server_message(&text)?
                     .iter()
                     .any(|event| matches!(event, Event::SetupComplete))
@@ -396,9 +422,12 @@ async fn run(
         }
     }
 
-    sink.send(send(json!({ "realtimeInput": { "activityStart": {} } })))
-        .await
-        .map_err(|error| format!("Gemini Live connection failed: {error}"))?;
+    remember(&mut log, started, "(client) setup complete");
+    if !config.auto_activity {
+        sink.send(send(json!({ "realtimeInput": { "activityStart": {} } })))
+            .await
+            .map_err(|error| format!("Gemini Live connection failed: {error}"))?;
+    }
 
     let engine = base64::engine::general_purpose::STANDARD;
     let mut transcript = Transcript {
@@ -409,6 +438,7 @@ async fn run(
     let mut hard_deadline = Instant::now() + Duration::from_secs(24 * 60 * 60);
     let mut quiet_deadline: Option<Instant> = None;
     let mut last_preview = String::new();
+    let mut last_committed = String::new();
 
     let outcome = loop {
         let quiet = quiet_deadline.unwrap_or(hard_deadline);
@@ -425,12 +455,23 @@ async fn run(
                     }
                 }
                 Some(Command::Finish) => {
-                    if let Err(error) = sink.send(send(json!({ "realtimeInput": { "activityEnd": {} } }))).await {
+                    remember(&mut log, started, "(client) finish");
+                    let end = if config.auto_activity {
+                        json!({ "realtimeInput": { "audioStreamEnd": true } })
+                    } else {
+                        json!({ "realtimeInput": { "activityEnd": {} } })
+                    };
+                    if let Err(error) = sink.send(send(end)).await {
                         break Err(format!("Gemini Live connection failed: {error}"));
                     }
                     finishing = true;
                     hard_deadline = Instant::now() + FINAL_TIMEOUT;
-                    quiet_deadline = Some(Instant::now() + QUIET_AFTER_OTHER);
+                    // With automatic turns the last segment may already be final; then only a
+                    // short wait is needed. With manual turns the transcript always comes after this.
+                    let settled = config.auto_activity
+                        && transcript.interim.trim().is_empty()
+                        && !transcript.text().is_empty();
+                    quiet_deadline = Some(Instant::now() + if settled { QUIET_WHEN_SETTLED } else { QUIET_WHILE_PENDING });
                 }
                 Some(Command::Cancel) | None => break Err(CANCELLED.into()),
             },
@@ -453,7 +494,7 @@ async fn run(
                         break Err("Gemini Live closed the connection before the transcript arrived.".into());
                     }
                 };
-                remember(&mut log, &raw);
+                remember(&mut log, started, &raw);
                 let events = match parse_server_message(&raw) {
                     Ok(events) => events,
                     Err(error) => break Err(error),
@@ -463,16 +504,25 @@ async fn run(
                     match event {
                         Event::Interim(text) => {
                             transcript.interim = text;
-                            if finishing { quiet_deadline = Some(Instant::now() + QUIET_AFTER_OTHER); }
+                            if finishing { quiet_deadline = Some(Instant::now() + QUIET_WHILE_PENDING); }
                         }
                         Event::Final(text) => {
                             transcript.push_final(&text);
-                            if finishing { quiet_deadline = Some(Instant::now() + QUIET_AFTER_FINAL); }
+                            if finishing {
+                                // A manual turn has exactly one final transcript: it is complete.
+                                if !config.auto_activity && !transcript.text().is_empty() { done = true; }
+                                quiet_deadline = Some(Instant::now() + QUIET_AFTER_FINAL);
+                            }
                         }
                         Event::TurnComplete if finishing => done = true,
-                        _ => {
-                            if finishing { quiet_deadline = Some(Instant::now() + QUIET_AFTER_OTHER); }
-                        }
+                        _ => {}
+                    }
+                }
+                if let Some(on_commit) = &on_commit {
+                    let committed = transcript.text();
+                    if committed != last_committed {
+                        on_commit(&committed);
+                        last_committed = committed;
                     }
                 }
                 if let Some(app) = &app {
@@ -496,7 +546,11 @@ async fn run(
         }
     };
 
-    let _ = timeout(Duration::from_millis(300), sink.send(Message::Close(None))).await;
+    // Say goodbye in the background; the transcript is ready now.
+    tauri::async_runtime::spawn(async move {
+        let _ = timeout(Duration::from_millis(500), sink.send(Message::Close(None))).await;
+        drop(stream);
+    });
     outcome?;
     let text = transcript.text();
     if text.is_empty() {
@@ -548,6 +602,8 @@ mod tests {
                 "setup.inputAudioTranscription.sourceText".into(),
                 json!("Earlier text"),
             )],
+
+            auto_activity: false,
         }
     }
 
