@@ -1,4 +1,6 @@
 mod adapters;
+#[doc(hidden)]
+pub mod live;
 
 use adapters::{KeyValue, RequestTemplate, Vars};
 use enigo::{Direction, Enigo, Key, Keyboard, Settings as EnigoSettings};
@@ -12,7 +14,10 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     str::FromStr,
-    sync::Mutex,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Mutex,
+    },
     thread,
     time::Duration,
 };
@@ -286,6 +291,19 @@ struct AppState {
     update_install: tauri::async_runtime::Mutex<()>,
     /// Most recent recording, kept in memory only so templates can be tested.
     last_audio: Mutex<Option<(Vec<u8>, String)>>,
+    /// The Gemini Transcribe Live session of the dictation in progress, if any.
+    live: Mutex<Option<ActiveLive>>,
+    /// The session whose transcript is being awaited, so Cancel still reaches it.
+    live_finishing: Mutex<Option<(u64, std::sync::Arc<live::CancelFlag>)>>,
+    live_counter: AtomicU64,
+}
+
+/// A live session plus the provider and key it started with. The fallback upload reuses them,
+/// so editing the mode mid-dictation can never send another provider's key to Google.
+struct ActiveLive {
+    handle: live::LiveHandle,
+    provider: ProviderSettings,
+    key: String,
 }
 
 fn settings_path(config_dir: &PathBuf) -> PathBuf {
@@ -926,6 +944,112 @@ fn is_gemini_transcribe_model(model: &str) -> bool {
     model.trim().to_ascii_lowercase().contains("transcribe")
 }
 
+/// Gemini Transcribe Live models stream over the Live API WebSocket instead of one upload.
+fn is_gemini_live_model(model: &str) -> bool {
+    let model = model.trim().to_ascii_lowercase();
+    model.contains("transcribe") && model.contains("live")
+}
+
+fn is_gemini_live_provider(provider: &ProviderSettings) -> bool {
+    provider.provider == "gemini" && !provider.uses_template() && is_gemini_live_model(&provider.model)
+}
+
+/// The upload model used when a live session cannot run (a WebM re-send, or a live failure).
+const GEMINI_UPLOAD_FALLBACK_MODEL: &str = "gemini-transcribe-1";
+const GEMINI_INTERACTIONS_ENDPOINT: &str =
+    "https://generativelanguage.googleapis.com/v1beta/interactions";
+
+fn gemini_upload_fallback(provider: &ProviderSettings) -> ProviderSettings {
+    let mut fallback = provider.clone();
+    fallback.model = GEMINI_UPLOAD_FALLBACK_MODEL.into();
+    fallback.endpoint = GEMINI_INTERACTIONS_ENDPOINT.into();
+    // Extra parameters target the live setup message, not the upload request.
+    fallback.extra_params.clear();
+    fallback
+}
+
+fn live_config(profile: &DictationProfile, provider: &ProviderSettings, key: &str) -> live::LiveConfig {
+    let vars = stage_vars(profile, provider, key, "", live::PCM_MIME_TYPE);
+    let locale = vars["locale"].trim().to_string();
+    let extra = provider
+        .extra_params
+        .iter()
+        .filter(|param| !param.key.trim().is_empty())
+        .map(|param| {
+            let path = param.key.trim();
+            // Short keys such as `inputAudioTranscription.sourceText` are relative to `setup`.
+            let path = if path.starts_with("setup.") {
+                path.to_string()
+            } else {
+                format!("setup.{path}")
+            };
+            (
+                path,
+                parse_extra_value(&adapters::render(&param.value, &vars, adapters::Escape::Plain)),
+            )
+        })
+        .collect();
+    live::LiveConfig {
+        endpoint: provider.endpoint.clone(),
+        api_key: key.to_string(),
+        model: provider.model.clone(),
+        smart: provider.transcribe_mode != "verbatim",
+        language_codes: if locale.is_empty() { Vec::new() } else { vec![locale] },
+        vocabulary: vocabulary_terms(&vars["prompt"]),
+        extra,
+    }
+}
+
+/// Runs a whole recording through Gemini Transcribe Live. Only 16 kHz mono WAV can be
+/// streamed as-is; anything else goes to the upload model.
+async fn send_gemini_live_clip(
+    client: &reqwest::Client,
+    profile: &DictationProfile,
+    provider: &ProviderSettings,
+    vars: &Vars,
+    key: &str,
+    bytes: &[u8],
+    mime_type: &str,
+) -> Result<(adapters::HttpOutcome, Option<String>), String> {
+    let Some(pcm) = live::wav_pcm16_mono_16k(bytes) else {
+        let fallback = gemini_upload_fallback(provider);
+        let outcome =
+            send_gemini_transcription(client, &fallback, vars, key, bytes, mime_type).await?;
+        let text = outcome
+            .is_success()
+            .then(|| gemini_transcript(&outcome.body))
+            .flatten();
+        let body = format!(
+            "This recording is not 16 kHz mono WAV, so it was sent to {GEMINI_UPLOAD_FALLBACK_MODEL} instead of streamed. Dictate once with this mode to test the live model.\n\n{}",
+            outcome.body
+        );
+        return Ok((
+            adapters::HttpOutcome {
+                status: outcome.status,
+                body,
+            },
+            text,
+        ));
+    };
+    match live::transcribe_pcm(live_config(profile, provider, key), pcm).await {
+        Ok(outcome) => Ok((
+            adapters::HttpOutcome {
+                status: 200,
+                body: json!({ "transcript": outcome.text, "serverMessages": outcome.log })
+                    .to_string(),
+            },
+            Some(outcome.text),
+        )),
+        Err(error) => Ok((
+            adapters::HttpOutcome {
+                status: 502,
+                body: json!({ "error": { "message": error } }).to_string(),
+            },
+            None,
+        )),
+    }
+}
+
 /// Maps the saved thinking level setting to the Gemini API value (`None` omits the override).
 fn gemini_thinking_level(level: &str) -> Option<&'static str> {
     match level.trim().to_ascii_lowercase().as_str() {
@@ -949,12 +1073,13 @@ fn gemini_transcription_body(
     let locale = vars.get("locale").map(String::as_str).unwrap_or("").trim();
     let prompt = vars.get("prompt").map(String::as_str).unwrap_or("").trim();
     let mut body = if is_gemini_transcribe_model(&provider.model) {
-        let mode = if provider.transcribe_mode == "verbatim" {
-            "verbatim"
+        // Verbatim is the API default; `mode` takes the string "smart" or a `{ "type": … }`
+        // object, so Direct sends no mode at all.
+        let mut config = if provider.transcribe_mode == "verbatim" {
+            json!({})
         } else {
-            "smart"
+            json!({ "mode": "smart" })
         };
-        let mut config = json!({ "mode": mode });
         if !locale.is_empty() {
             config["language_codes"] = json!([locale]);
         }
@@ -1038,8 +1163,15 @@ async fn send_gemini_transcription(
     use base64::Engine;
     let audio = base64::engine::general_purpose::STANDARD.encode(bytes);
     let body = gemini_transcription_body(provider, vars, audio, mime_type);
+    // Switching from a live model can leave the WebSocket address in place; uploads need HTTPS.
+    let endpoint = match provider.endpoint.trim() {
+        endpoint if endpoint.starts_with("wss://") || endpoint.starts_with("ws://") || endpoint.is_empty() => {
+            GEMINI_INTERACTIONS_ENDPOINT
+        }
+        endpoint => endpoint,
+    };
     let response = client
-        .post(provider.endpoint.trim())
+        .post(endpoint)
         .header("x-goog-api-key", key)
         .header("Api-Revision", GEMINI_API_REVISION)
         .json(&body)
@@ -1158,6 +1290,15 @@ async fn run_stage(
         StageInput::Text(text) => (*text, ""),
     };
     let vars = stage_vars(profile, provider, &key, text, mime_type);
+    if let (true, StageInput::Audio { bytes, mime_type }) = (is_gemini_live_provider(provider), &input) {
+        let (outcome, text) =
+            send_gemini_live_clip(client, profile, provider, &vars, &key, bytes, mime_type).await?;
+        return Ok(StageOutcome {
+            status: outcome.status,
+            body: outcome.body,
+            text,
+        });
+    }
     let outcome = if provider.uses_template() {
         let audio = match &input {
             StageInput::Audio { bytes, mime_type } => Some(adapters::Audio {
@@ -1360,6 +1501,10 @@ fn is_gemini_audio_input_model(id: &str) -> bool {
     if !id.starts_with("gemini-") {
         return false;
     }
+    if is_gemini_live_model(&id) {
+        // Streams over the Live API; HushType handles it natively.
+        return true;
+    }
     const EXCLUDED: &[&str] = &[
         "-live",
         "live-",
@@ -1460,9 +1605,18 @@ async fn transcribe_audio(
         "Transcription",
         response_path_label(&profile.transcription),
     )?;
+    finish_pipeline(&client, profile, raw_text).await
+}
+
+/// Runs the optional second model on a transcript.
+async fn finish_pipeline(
+    client: &reqwest::Client,
+    profile: &DictationProfile,
+    raw_text: String,
+) -> Result<TranscriptionResult, String> {
     let final_text = if profile.cleanup_enabled {
         let outcome = run_stage(
-            &client,
+            client,
             profile,
             "cleanup",
             &profile.cleanup,
@@ -1482,6 +1636,164 @@ async fn transcribe_audio(
         raw_text,
         final_text,
     })
+}
+
+fn find_profile(state: &AppState, profile_id: &str) -> Result<DictationProfile, String> {
+    state
+        .settings
+        .lock()
+        .map_err(|_| "Settings are busy".to_string())?
+        .profiles
+        .iter()
+        .find(|profile| profile.id == profile_id)
+        .cloned()
+        .ok_or_else(|| "That dictation mode no longer exists.".to_string())
+}
+
+/// Opens a Gemini Transcribe Live session for a dictation that is starting. Returns its id.
+/// `provider` is the speech settings the window is showing, which may be newer than the saved
+/// ones when the user starts dictating right after switching engines.
+#[tauri::command]
+fn live_start(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    profile_id: String,
+    provider: Option<ProviderSettings>,
+) -> Result<u64, String> {
+    let profile = find_profile(&state, &profile_id)?;
+    let provider = provider.unwrap_or_else(|| profile.transcription.clone());
+    if !is_gemini_live_provider(&provider) {
+        return Err("This mode does not use a Gemini Transcribe Live model.".into());
+    }
+    let key = key_for_request(&profile, "transcription", &provider, None)?;
+    let id = state.live_counter.fetch_add(1, Ordering::Relaxed) + 1;
+    let handle = live::spawn(id, profile_id, live_config(&profile, &provider, &key), Some(app));
+    let previous = state
+        .live
+        .lock()
+        .map_err(|_| "Live session is busy".to_string())?
+        .replace(ActiveLive { handle, provider, key });
+    if let Some(previous) = previous {
+        previous.handle.cancel();
+    }
+    Ok(id)
+}
+
+/// Queues 16 kHz, 16-bit, mono PCM for the live session.
+#[tauri::command]
+fn live_audio(state: State<'_, AppState>, session_id: u64, chunk: Vec<u8>) -> Result<(), String> {
+    let live = state
+        .live
+        .lock()
+        .map_err(|_| "Live session is busy".to_string())?;
+    match live.as_ref() {
+        Some(active) if active.handle.id == session_id => {
+            active.handle.send_audio(chunk);
+            Ok(())
+        }
+        _ => Err("The live session has ended.".into()),
+    }
+}
+
+/// Cancels a live session while recording or while its transcript is being awaited. Nothing
+/// more is sent, and the fallback upload is skipped.
+#[tauri::command]
+fn live_cancel(state: State<'_, AppState>, session_id: u64) {
+    if let Ok(mut live) = state.live.lock() {
+        if live.as_ref().is_some_and(|active| active.handle.id == session_id) {
+            if let Some(active) = live.take() {
+                active.handle.cancel();
+            }
+        }
+    }
+    if let Ok(finishing) = state.live_finishing.lock() {
+        if let Some((id, flag)) = finishing.as_ref() {
+            if *id == session_id {
+                flag.cancel();
+            }
+        }
+    }
+}
+
+/// Ends the live turn, waits for the final transcript, and runs the second model. If the live
+/// session failed, the full recording (`audio`, 16 kHz WAV) goes to the upload model instead,
+/// with the provider and key the session started with.
+#[tauri::command]
+async fn live_finish(
+    state: State<'_, AppState>,
+    session_id: u64,
+    audio: Vec<u8>,
+    mime_type: String,
+    profile_id: String,
+) -> Result<TranscriptionResult, String> {
+    if !audio.is_empty() {
+        if let Ok(mut last) = state.last_audio.lock() {
+            *last = Some((audio.clone(), mime_type.clone()));
+        }
+    }
+    let active = {
+        let mut live = state
+            .live
+            .lock()
+            .map_err(|_| "Live session is busy".to_string())?;
+        match live.as_ref() {
+            Some(active) if active.handle.id == session_id && active.handle.profile_id == profile_id => {
+                live.take()
+            }
+            _ => None,
+        }
+    }
+    .ok_or_else(|| "The live session has ended. Try dictating again.".to_string())?;
+    let cancel = active.handle.cancel_flag();
+    if let Ok(mut finishing) = state.live_finishing.lock() {
+        *finishing = Some((session_id, cancel.clone()));
+    }
+    let result = finish_live_session(&state, active, &cancel, &audio, &mime_type, &profile_id).await;
+    if let Ok(mut finishing) = state.live_finishing.lock() {
+        if finishing.as_ref().is_some_and(|(id, _)| *id == session_id) {
+            *finishing = None;
+        }
+    }
+    result
+}
+
+async fn finish_live_session(
+    state: &AppState,
+    active: ActiveLive,
+    cancel: &live::CancelFlag,
+    audio: &[u8],
+    mime_type: &str,
+    profile_id: &str,
+) -> Result<TranscriptionResult, String> {
+    const CANCELLED: &str = "Cancelled.";
+    let ActiveLive { handle, provider, key } = active;
+    let profile = find_profile(state, profile_id)?;
+    let client = http_client()?;
+    let raw_text = match handle.finish().await {
+        Ok(outcome) => outcome.text,
+        Err(_) if cancel.is_cancelled() => return Err(CANCELLED.into()),
+        Err(error) if audio.is_empty() => return Err(error),
+        Err(error) => {
+            let fallback = gemini_upload_fallback(&provider);
+            let input = StageInput::Audio { bytes: audio, mime_type };
+            let outcome =
+                run_stage(&client, &profile, "transcription", &fallback, input, Some(key)).await;
+            match outcome.and_then(|outcome| {
+                stage_result(outcome, "Transcription", response_path_label(&fallback))
+            }) {
+                Ok(text) => text,
+                Err(fallback_error) => {
+                    return Err(format!(
+                        "{error}\n\nThe {GEMINI_UPLOAD_FALLBACK_MODEL} fallback also failed: {fallback_error}"
+                    ))
+                }
+            }
+        }
+    };
+    if cancel.is_cancelled() {
+        return Err(CANCELLED.into());
+    }
+    finish_pipeline(&client, &profile, raw_text).await
 }
 
 #[derive(Debug, Serialize)]
@@ -1971,6 +2283,9 @@ pub fn run() {
                 settings: Mutex::new(settings.clone()),
                 config_dir,
                 last_audio: Mutex::new(None),
+                live: Mutex::new(None),
+                live_finishing: Mutex::new(None),
+                live_counter: AtomicU64::new(0),
                 update_install: tauri::async_runtime::Mutex::new(()),
             });
             if let Err(error) = register_shortcuts(&app.handle(), &settings) {
@@ -2015,6 +2330,10 @@ pub fn run() {
             show_failed_recording,
             list_models,
             transcribe_audio,
+            live_start,
+            live_audio,
+            live_finish,
+            live_cancel,
             test_provider,
             paste_text,
             set_overlay,
@@ -2125,7 +2444,8 @@ mod tests {
             "audio/webm;codecs=opus",
         );
         let config = &body["generation_config"]["transcription_config"];
-        assert_eq!(config["mode"], "verbatim");
+        // Verbatim is the API default, so Direct sends no mode.
+        assert!(config.get("mode").is_none());
         assert_eq!(config["language_codes"], json!(["en-US"]));
         assert_eq!(
             config["custom_vocabulary"],
@@ -2343,6 +2663,7 @@ mod tests {
                 "gemini-3.8-flash",
                 "gemini-4-hydrogen",
                 "gemini-3.1-pro-preview",
+                "gemini-3.5-transcribe-live",
             ]
         );
 
@@ -2380,6 +2701,32 @@ mod tests {
             openai_ids,
             vec!["gpt-4o-mini-transcribe", "whisper-1", "nova-3"]
         );
+    }
+
+    #[test]
+    fn live_models_are_detected_and_fall_back_to_upload() {
+        assert!(is_gemini_live_model("gemini-transcribe-live-1"));
+        assert!(is_gemini_live_model("gemini-3.5-transcribe-live"));
+        assert!(!is_gemini_live_model("gemini-transcribe-1"));
+        assert!(!is_gemini_live_model("gemini-3.8-live"));
+
+        let mut provider = gemini_provider("smart");
+        provider.model = "gemini-transcribe-live-1".into();
+        assert!(is_gemini_live_provider(&provider));
+        provider.extra_params = vec![KeyValue {
+            key: "inputAudioTranscription.sourceText".into(),
+            value: "\"Earlier\"".into(),
+        }];
+        let fallback = gemini_upload_fallback(&provider);
+        assert_eq!(fallback.model, "gemini-transcribe-1");
+        assert_eq!(fallback.endpoint, GEMINI_INTERACTIONS_ENDPOINT);
+        assert!(fallback.extra_params.is_empty());
+
+        let profile = default_profile("live", "Live", "", false);
+        let config = live_config(&profile, &provider, "key");
+        assert!(config.smart);
+        assert_eq!(config.extra[0].0, "setup.inputAudioTranscription.sourceText");
+        assert_eq!(config.extra[0].1, json!("Earlier"));
     }
 
     #[test]

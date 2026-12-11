@@ -84,6 +84,42 @@ export async function transcribe(
   });
 }
 
+/**
+ * Opens a Gemini Transcribe Live session for a dictation that is starting. Pass the speech
+ * settings on screen: they can be newer than the saved ones right after switching engines.
+ */
+export async function liveStart(profileId: string, provider: ProviderSettings): Promise<number> {
+  if (!isTauri()) throw new Error("Live transcription needs the desktop app.");
+  return invoke<number>("live_start", { profileId, provider });
+}
+
+/** Queues 16 kHz, 16-bit mono PCM for the session. */
+export async function liveAudio(sessionId: number, chunk: Uint8Array): Promise<void> {
+  if (!isTauri()) return;
+  await invoke("live_audio", { sessionId, chunk: Array.from(chunk) });
+}
+
+/** Ends the turn, waits for the final transcript, and runs the second model. */
+export async function liveFinish(sessionId: number, audio: Uint8Array, mimeType: string, profileId: string): Promise<TranscriptionResult> {
+  return invoke<TranscriptionResult>("live_finish", { sessionId, audio: Array.from(audio), mimeType, profileId });
+}
+
+export async function liveCancel(sessionId: number): Promise<void> {
+  if (!isTauri()) return;
+  await invoke("live_cancel", { sessionId });
+}
+
+export interface LivePreview {
+  sessionId: number;
+  text: string;
+}
+
+/** The words Gemini Live has heard so far, as the user speaks. */
+export async function onLiveTranscript(callback: (preview: LivePreview) => void): Promise<UnlistenFn> {
+  if (!isTauri()) return () => undefined;
+  return listen<LivePreview>("live-transcript", (event) => callback(event.payload));
+}
+
 export async function pasteText(text: string): Promise<void> {
   if (!isTauri()) {
     await navigator.clipboard?.writeText(text);

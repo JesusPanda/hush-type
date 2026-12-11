@@ -59,6 +59,17 @@ export const THINKING_LEVELS: readonly ThinkingLevel[] = ["default", "minimal", 
 export const isGeminiTranscribeModel = (model: string) =>
   model.trim().toLowerCase().includes("transcribe");
 
+/** True for Gemini Transcribe Live models, which stream over the Live API WebSocket. */
+export const isGeminiLiveModel = (model: string) => {
+  const id = model.trim().toLowerCase();
+  return id.includes("transcribe") && id.includes("live");
+};
+
+export const GEMINI_TRANSCRIBE_MODEL = "gemini-transcribe-1";
+export const GEMINI_TRANSCRIBE_LIVE_MODEL = "gemini-transcribe-live-1";
+export const GEMINI_INTERACTIONS_ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/interactions";
+export const GEMINI_LIVE_ENDPOINT = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
+
 /** True when the speech stage uses HushType's built-in Gemini Interactions request. */
 export const isNativeGeminiSpeech = (value: ProviderSettings, stage: PipelineStage) =>
   stage === "transcription" && value.provider === "gemini" && value.format === "openai";
@@ -66,6 +77,10 @@ export const isNativeGeminiSpeech = (value: ProviderSettings, stage: PipelineSta
 /** True when the speech stage uses a dedicated Gemini Transcribe model (Smart/Direct + custom_vocabulary). */
 export const isGeminiDedicatedTranscribe = (value: ProviderSettings, stage: PipelineStage) =>
   isNativeGeminiSpeech(value, stage) && isGeminiTranscribeModel(value.model);
+
+/** True when dictations in this mode stream to Gemini Transcribe Live while the user speaks. */
+export const isGeminiLiveSpeech = (value: ProviderSettings, stage: PipelineStage) =>
+  isNativeGeminiSpeech(value, stage) && isGeminiLiveModel(value.model);
 
 /** True when the stage uses a built-in Gemini request on a model that supports thinking_level. */
 export const isGeminiThinkingStage = (value: ProviderSettings) =>
@@ -350,9 +365,9 @@ export const PROVIDER_DEFAULTS: Record<ProviderId, { transcription?: ProviderSet
   gemini: {
     transcription: provider({
       provider: "gemini",
-      endpoint: "https://generativelanguage.googleapis.com/v1beta/interactions",
+      endpoint: GEMINI_INTERACTIONS_ENDPOINT,
       modelsEndpoint: "https://generativelanguage.googleapis.com/v1beta/models",
-      model: "gemini-3.5-transcribe",
+      model: GEMINI_TRANSCRIBE_MODEL,
       transcribeMode: "smart",
     }),
     cleanup: provider({
@@ -437,7 +452,9 @@ export const providerDefaults = (id: ProviderId, stage: PipelineStage) => {
 export const SUGGESTED_MODELS: Partial<Record<ProviderId, Partial<Record<PipelineStage, ModelOption[]>>>> = {
   gemini: {
     transcription: [
-      { id: "gemini-3.5-transcribe", name: "Gemini 3.5 Transcribe · 2.6% WER · dedicated STT (low RPD)" },
+      { id: "gemini-transcribe-live-1", name: "Gemini Transcribe Live 1 · streams while you talk · ~0.3 s to final · no daily cap" },
+      { id: "gemini-transcribe-1", name: "Gemini Transcribe 1 · 2.2% WER · dedicated STT · 300 RPD free" },
+      { id: "gemini-3.5-transcribe", name: "Gemini 3.5 Transcribe · 2.6% WER · previous generation" },
       { id: "gemini-3.5-flash-lite", name: "Gemini 3.5 Flash-Lite · 500 RPD free · newest Flash-Lite" },
       { id: "gemini-3.1-flash-lite", name: "Gemini 3.1 Flash-Lite · 3.4% WER · 500 RPD free, 82× speed" },
       { id: "gemini-3-flash-preview", name: "Gemini 3 Flash · 2.9% WER · top benchmarked Flash STT" },

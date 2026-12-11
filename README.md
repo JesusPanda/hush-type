@@ -14,7 +14,7 @@ You can add, rename, duplicate by configuration, or delete modes. Every mode own
 - Any number of user-created modes with independent global hotkeys
 - Per-mode pipelines: speech-to-text followed by an optional transformation model
 - Groq, Cerebras, Gemini, OpenAI, Anthropic, Azure OpenAI, and custom correction providers
-- Google Gemini speech-to-text (`gemini-3.5-transcribe` and multimodal Gemini models via the Interactions API, with Smart and Direct modes), Microsoft Azure Speech (MAI-Transcribe-2, LLM Speech, Fast Transcription), and Deepgram speech-to-text
+- Google Gemini speech-to-text: **Gemini Transcribe Live 1** (streams while you speak), **Gemini Transcribe 1** (upload), and multimodal Gemini models, with Smart and Direct modes, Microsoft Azure Speech (MAI-Transcribe-2, LLM Speech, Fast Transcription), and Deepgram speech-to-text
 - Custom request templates for APIs that are not OpenAI-compatible, with cURL import and a live test panel
 - Extra request parameters for OpenAI-compatible providers (reasoning effort, temperature, timestamps…)
 - Provider model discovery through editable Models API endpoints
@@ -67,12 +67,18 @@ Placeholders are escaped for where they appear (URL, JSON, header); `{{raw:name}
 
 ### Google Gemini
 
-Choose **Google Gemini** as the speech provider and paste a Gemini API key. HushType calls the Interactions API (`/v1beta/interactions`) and supports both `gemini-3.5-transcribe` (dedicated STT) and multimodal Gemini models (`gemini-3.5-flash-lite`, `gemini-3.1-flash-lite`, `gemini-3-flash-preview`, `gemini-3.8-flash`, `gemini-4-hydrogen`, `gemini-3.1-pro-preview`) for higher daily request limits. Both families support the two transcription modes:
+Choose **Google Gemini** as the speech provider and paste a Gemini API key, then pick an **Engine**:
+
+- **Transcribe Live 1** (`gemini-transcribe-live-1`) streams 16 kHz audio over the Gemini Live API WebSocket while you talk. Starting and finishing a dictation (pressing the hotkey, then pressing it again) mark the start and end of your turn, HushType shows the words as they are heard, and the final text arrives a fraction of a second after you finish. Live sessions have no daily request cap (only tokens per minute). If a live session fails, HushType automatically re-sends the recording to `gemini-transcribe-1`. Silence trimming and WAV conversion do not apply, because audio is streamed as it is captured. Extra parameters are merged into the live `setup` message (for example `inputAudioTranscription.sourceText`).
+- **Transcribe 1** (`gemini-transcribe-1`, the default) uploads the clip to the Interactions API (`/v1beta/interactions`) when you finish dictating. It is the most accurate option; the free tier allows 300 requests a day.
+- **General Gemini model** uses a multimodal model (`gemini-4-hydrogen`, `gemini-3.8-flash`, `gemini-3.5-flash-lite`, …) prompted to transcribe. `gemini-3.5-transcribe` still works too.
+
+All engines support the two transcription modes:
 
 - **Smart** (default) removes fillers and false starts, keeps only your final self-correction, formats lists, numbers, dates, and currency, and applies spoken edits such as "delete the last sentence" or "make that a bulleted list".
 - **Direct** is verbatim: an exact word-for-word transcript.
 
-For `gemini-3.5-transcribe`, the mode's speech prompt becomes **Custom vocabulary**: list names and terms separated by commas or new lines and they are sent as `custom_vocabulary` (up to 1,000 terms; Google recommends about 100), and a fixed language is sent as `language_codes` (auto-detect sends none). For multimodal Gemini models (and Gemini second-stage cleanup models), it becomes **Speech prompt & vocabulary** and you can pick a **Thinking level** (`Minimal`, `Low`, `Medium`, `High`, `Extra high`, or `Auto`; defaults to `Low` for faster responses).
+For the Transcribe models (live and upload), the mode's speech prompt becomes **Custom vocabulary**: list names and terms separated by commas or new lines and they are sent as `custom_vocabulary` (up to 1,000 terms; Google recommends about 100), and a fixed language is sent as `language_codes` (auto-detect sends none). For multimodal Gemini models (and Gemini second-stage cleanup models), it becomes **Speech prompt & vocabulary** and you can pick a **Thinking level** (`Minimal`, `Low`, `Medium`, `High`, `Extra high`, or `Auto`; defaults to `Low` for faster responses).
 
 ### Microsoft MAI-Transcribe
 

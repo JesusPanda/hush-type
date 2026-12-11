@@ -1,6 +1,6 @@
 [package]
 name = "hush-type"
-version = "0.3.2"
+version = "0.4.0"
 description = "A private, bring-your-own-model voice dictation app"
 authors = ["HushType"]
 edition = "2021"
@@ -24,3 +24,9 @@ arboard = "3"
 base64 = "0.22"
 enigo = "0.3"
 uuid = { version = "1", features = ["v4"] }
+tokio = { version = "1", features = ["sync", "time", "macros"] }
+tokio-tungstenite = { version = "0.26", features = ["native-tls"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt", "net", "time", "macros"] }

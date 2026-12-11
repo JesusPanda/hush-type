@@ -29,8 +29,13 @@ import {
   installUpdate,
   listModels,
   loadHistory,
+  liveAudio,
+  liveCancel,
+  liveFinish,
+  liveStart,
   loadSettings,
   onCancelShortcut,
+  onLiveTranscript,
   onOverlayCancel,
   onShortcut,
   openExternalUrl,
@@ -49,7 +54,13 @@ import {
   MODE_PIGMENTS,
   TEMPLATE_PRESETS,
   applyTemplatePreset,
+  GEMINI_INTERACTIONS_ENDPOINT,
+  GEMINI_LIVE_ENDPOINT,
+  GEMINI_TRANSCRIBE_LIVE_MODEL,
+  GEMINI_TRANSCRIBE_MODEL,
   isGeminiDedicatedTranscribe,
+  isGeminiLiveModel,
+  isGeminiLiveSpeech,
   isGeminiThinkingStage,
   isNativeGeminiSpeech,
   normalizeSettings,
@@ -111,9 +122,26 @@ function ModeIcon({ profile, size = 15 }: { profile: Pick<DictationProfile, "cle
   return profile.cleanupEnabled ? <Sparkles size={size} strokeWidth={1.9} /> : <Mic size={size} strokeWidth={1.9} />;
 }
 
-function Logo() {
-  return <span className="logo-mark" aria-hidden="true">{MODE_PIGMENTS.slice(0, 4).map((item) => <i key={item.id} style={{ background: item.hex }} />)}<b /></span>;
+/** "HushType" in the narrow cut, a short wave in the mode pigments, and the caret the voice types into. */
+function Logo({ live = false, color }: { live?: boolean; color?: string }) {
+  return (
+    <span className={`wordmark ${live ? "live" : ""}`} style={color ? pig(color) : undefined}>
+      <span className="wordmark-word">HushType</span>
+      <span className="wordmark-tail" aria-hidden="true">{MODE_PIGMENTS.slice(0, 4).map((item) => <i key={item.id} style={{ background: item.hex }} />)}</span>
+      <b className="wordmark-caret" aria-hidden="true" />
+    </span>
+  );
 }
+
+/** Keeps the newest words of a live transcript, trimmed at a word boundary. */
+const LIVE_TEXT_LIMIT = 160;
+const liveTail = (text: string) => {
+  const clean = text.replace(/\s+/g, " ").trim();
+  if (clean.length <= LIVE_TEXT_LIMIT) return { text: clean, clipped: false };
+  const slice = clean.slice(-LIVE_TEXT_LIMIT);
+  const space = slice.indexOf(" ");
+  return { text: `…${space > 0 && space < 24 ? slice.slice(space + 1) : slice}`, clipped: true };
+};
 
 function Keys({ shortcut, empty = "No hotkey" }: { shortcut: string; empty?: string }) {
   if (!shortcut) return <span className="keys empty">{empty}</span>;
@@ -204,9 +232,11 @@ interface DictateControlProps {
   onOpenLog: () => void;
   onDismissError: () => void;
   onClearLog: () => void;
+  /** Interim transcript while recording; shown in place of the level wave. */
+  liveText?: string;
 }
 
-function DictateControl({ state, profile, color, levels, error, errorLog, logOpen, onToggle, onCancel, onOpenLog, onDismissError, onClearLog }: DictateControlProps) {
+function DictateControl({ state, profile, color, levels, error, errorLog, logOpen, onToggle, onCancel, onOpenLog, onDismissError, onClearLog, liveText }: DictateControlProps) {
   const title: Record<RecordingState, string> = {
     idle: "Dictate",
     recording: "Listening",
@@ -223,8 +253,14 @@ function DictateControl({ state, profile, color, levels, error, errorLog, logOpe
         : state === "error"
           ? <CircleAlert size={15} />
           : <ModeIcon profile={profile} />;
+  const live = state === "recording" && liveText?.trim() ? liveTail(liveText) : null;
+  const wave = (
+    <span className={`dictate-wave ${live ? "mini" : ""}`} aria-hidden="true">
+      {(live ? levels.slice(-10) : levels).map((level, index) => <i key={index} style={{ transform: `scaleY(${Math.max(0.12, Math.min(1, level))})` }} />)}
+    </span>
+  );
   const detail = state === "recording"
-    ? <span className="dictate-wave" aria-label="Click to finish">{levels.map((level, index) => <i key={index} style={{ transform: `scaleY(${Math.max(0.12, Math.min(1, level))})` }} />)}</span>
+    ? live ? null : wave
     : <small>{state === "error" ? error || "Something went wrong" : profile.name}</small>;
   const current = state === "error" ? errorLog[0] : undefined;
   return (
@@ -233,10 +269,11 @@ function DictateControl({ state, profile, color, levels, error, errorLog, logOpe
       <div className={`dictate-control state-${state}`}>
         <button className="dictate-main" onClick={state === "error" ? onOpenLog : onToggle} disabled={state === "processing"} title={state === "recording" ? "Click to finish" : undefined}>
           <span className="dictate-icon">{icon}</span>
-          <span className="dictate-copy"><strong>{title[state]}</strong>{detail}</span>
+          <span className="dictate-copy"><strong className={live ? "with-wave" : undefined}>{title[state]}{live && wave}</strong>{detail}</span>
         </button>
         {state === "idle" && errorLog.length > 0 && <button className="dictate-log" onClick={logOpen ? onDismissError : onOpenLog} title="Recent errors" aria-label="Recent errors"><CircleAlert size={13} />{errorLog.length}</button>}
         {state !== "idle" && state !== "success" && <button className="dictate-cancel" onClick={onCancel} title="Cancel and discard" aria-label="Cancel and discard"><X size={14} strokeWidth={2.2} /></button>}
+        {live && <p className={`dictate-live ${live.clipped ? "clipped" : ""}`} title={liveText}><span className="dictate-live-window"><span>{live.text}<i className="dictate-caret" aria-hidden="true" /></span></span></p>}
       </div>
     </div>
   );
@@ -277,7 +314,7 @@ function Sidebar({
 }: SidebarProps) {
   return (
     <aside className="sidebar">
-      <div className="brand"><Logo /><span>HushType</span></div>
+      <div className="brand"><Logo live={dictate.state === "recording"} color={dictate.color} /></div>
       <div className="nav-group modes-group">
         <div className="nav-label"><span>Modes</span><button onClick={onAddMode} title="New mode" aria-label="New mode"><Plus size={14} /></button></div>
         <div className="mode-nav">
@@ -574,6 +611,7 @@ function ProviderEditor({ profile, stage, onChange, onSaveKey }: ProviderEditorP
         </div>
         <label className="span-two"><span>API endpoint {provider.endpoint.includes("YOUR-RESOURCE") && <small className="warn">Replace YOUR-RESOURCE with your resource name</small>}</span><input className="code" spellCheck={false} value={provider.endpoint} onChange={(event) => onChange({ ...provider, endpoint: event.target.value })} /></label>
         <label className="span-two"><span>Models endpoint <small>Optional. Used to list available models.</small></span><input className="code" spellCheck={false} value={provider.modelsEndpoint} onChange={(event) => onChange({ ...provider, modelsEndpoint: event.target.value })} /></label>
+        {isNativeGeminiSpeech(provider, stage) && <GeminiEnginePicker provider={provider} onChange={onChange} />}
         {isNativeGeminiSpeech(provider, stage) && <GeminiModePicker value={provider.transcribeMode} onChange={(transcribeMode) => onChange({ ...provider, transcribeMode })} />}
         {isGeminiThinkingStage(provider) && <GeminiThinkingPicker model={provider.model} stage={stage} value={provider.thinkingLevel} onChange={(thinkingLevel) => onChange({ ...provider, thinkingLevel })} />}
         {stage === "transcription" && <label className="span-two setting-row"><div><strong>Always send WAV audio</strong><small>Needed by APIs that reject WebM (Microsoft MAI accepts WAV, MP3, FLAC). Silence trimming already sends WAV.</small></div><input type="checkbox" checked={provider.forceWav} onChange={(event) => onChange({ ...provider, forceWav: event.target.checked })} /></label>}
@@ -600,7 +638,52 @@ const GEMINI_MODES: Array<{ id: TranscribeMode; label: string; description: stri
   },
 ];
 
-/** Gemini 3.5 Transcribe's two modes. */
+type GeminiEngine = "live" | "upload" | "general";
+
+const GEMINI_ENGINES: Array<{ id: GeminiEngine; label: string; description: string }> = [
+  {
+    id: "live",
+    label: "Transcribe Live 1",
+    description: "Streams your voice while you talk, so the text is ready about 0.3 s after you finish. No daily request cap; about $0.0064 per minute on the paid tier. Silence trimming and WAV conversion are skipped because audio streams as it is captured.",
+  },
+  {
+    id: "upload",
+    label: "Transcribe 1",
+    description: "Uploads the clip when you finish dictating. Most accurate (2.2% WER), about $0.0032 per minute. Free tier: 300 requests a day.",
+  },
+  {
+    id: "general",
+    label: "General Gemini model",
+    description: "A general multimodal model such as Gemini 4 Hydrogen, prompted to transcribe. Thinking tokens are billed, and it can answer instead of transcribe, so prefer a Transcribe model for plain dictation.",
+  },
+];
+
+const geminiEngineOf = (model: string): GeminiEngine =>
+  isGeminiLiveModel(model) ? "live" : model.trim().toLowerCase().includes("transcribe") ? "upload" : "general";
+
+/** Switches between streaming, upload, and general-model Gemini speech-to-text. */
+function GeminiEnginePicker({ provider, onChange }: { provider: ProviderSettings; onChange: (provider: ProviderSettings) => void }) {
+  const engine = geminiEngineOf(provider.model);
+  const active = GEMINI_ENGINES.find((item) => item.id === engine) ?? GEMINI_ENGINES[0];
+  const choose = (next: GeminiEngine) => {
+    if (next === engine) return;
+    if (next === "live") onChange({ ...provider, model: GEMINI_TRANSCRIBE_LIVE_MODEL, endpoint: GEMINI_LIVE_ENDPOINT });
+    else if (next === "upload") onChange({ ...provider, model: GEMINI_TRANSCRIBE_MODEL, endpoint: GEMINI_INTERACTIONS_ENDPOINT });
+    else onChange({ ...provider, model: "gemini-4-hydrogen", endpoint: GEMINI_INTERACTIONS_ENDPOINT });
+  };
+  return (
+    <div className="span-two format-switch engine-switch" role="radiogroup" aria-label="Gemini engine">
+      <span>Engine <small>{active.description}</small></span>
+      <div>
+        {GEMINI_ENGINES.map((item) => (
+          <button type="button" role="radio" key={item.id} aria-checked={item.id === engine} className={item.id === engine ? "active" : ""} onClick={() => choose(item.id)}>{item.label}</button>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+/** Gemini Transcribe's two modes. */
 function GeminiModePicker({ value, onChange }: { value: TranscribeMode; onChange: (mode: TranscribeMode) => void }) {
   const active = GEMINI_MODES.find((mode) => mode.id === value) ?? GEMINI_MODES[0];
   return (
@@ -714,7 +797,7 @@ const jumpTo = (id: string) => document.getElementById(id)?.scrollIntoView({ beh
 function Pipeline({ profile }: { profile: DictationProfile }) {
   return (
     <nav className="pipeline" aria-label="Pipeline">
-      <span className="pipe-end"><Mic size={14} strokeWidth={2} />Microphone</span>
+      <span className="pipe-end" title="Microphone"><Mic size={14} strokeWidth={1.75} /><span className="pipe-label">Microphone</span></span>
       <i className="pipe-wire" />
       <button type="button" className="pipe-stage" onClick={() => jumpTo("stage-speech")}><small>Speech to text</small><strong>{profile.transcription.model || "Choose a model"}</strong></button>
       <i className={`pipe-wire ${profile.cleanupEnabled ? "" : "bypass"}`} />
@@ -834,7 +917,7 @@ function GeneralView({
         : updateStatus === "error"
           ? updateMessage || "Couldn't check for updates."
           : updateInfo?.updateAvailable
-            ? `v${updateInfo.latestVersion} available${updateInfo.releaseName && updateInfo.releaseName !== `v${updateInfo.latestVersion}` ? ` · ${updateInfo.releaseName}` : ""}`
+            ? `v${updateInfo.latestVersion} available${updateInfo.releaseName && updateInfo.releaseName !== `v${updateInfo.latestVersion}` ? `, ${updateInfo.releaseName}` : ""}`
             : updateInfo
               ? `Up to date (v${updateInfo.currentVersion})`
               : updateMessage || "GitHub Releases";
@@ -938,6 +1021,13 @@ export default function App() {
   // second hotkey press arriving mid-transition must be judged against this ref instead.
   const phaseRef = useRef<Phase>("idle");
   const recordingProfileRef = useRef(DEFAULT_SETTINGS.activeProfileId);
+  // Gemini Transcribe Live: the open session, and a promise chain that keeps chunks in order.
+  const liveSessionRef = useRef<number | null>(null);
+  /** The live session whose transcript is being awaited; Cancel must still reach it. */
+  const liveFinishingRef = useRef<number | null>(null);
+  const liveChainRef = useRef<Promise<void>>(Promise.resolve());
+  const livePreviewRef = useRef<number | null>(null);
+  const [liveText, setLiveText] = useState("");
 
   useEffect(() => { settingsRef.current = settings; }, [settings]);
   useEffect(() => {
@@ -1051,18 +1141,35 @@ export default function App() {
     const session = sessionRef.current;
     if (settingsRef.current.overlayEnabled) void setOverlay(overlayFor(current, "processing"));
     let failedAudio: { bytes: Uint8Array; mimeType: string } | undefined;
+    const liveSession = liveSessionRef.current;
+    liveSessionRef.current = null;
+    liveFinishingRef.current = liveSession;
     try {
       const recording = await recorder.stop({ trimSilence: current.trimSilence, thresholdDb: current.silenceThresholdDb, forceWav: current.transcription.forceWav });
-      if (recording.durationMs < 350 || recording.bytes.length < 100) throw new Error("That recording was too short. Try again.");
+      if (recording.durationMs < 350 || recording.bytes.length < 100) {
+        if (liveSession !== null) { liveFinishingRef.current = null; void liveCancel(liveSession); }
+        throw new Error("That recording was too short. Try again.");
+      }
       let result;
       try {
-        result = await transcribe(recording.bytes, recording.mimeType, current.id, current.cleanupEnabled);
+        if (liveSession !== null) {
+          // Every chunk must reach the session before the turn ends.
+          await liveChainRef.current;
+          try {
+            result = await liveFinish(liveSession, recording.bytes, recording.mimeType, current.id);
+          } finally {
+            if (liveFinishingRef.current === liveSession) liveFinishingRef.current = null;
+          }
+        } else {
+          result = await transcribe(recording.bytes, recording.mimeType, current.id, current.cleanupEnabled);
+        }
       } catch (cause) {
         // Only keep audio when the API request failed; successful recordings are never written to disk.
         failedAudio = { bytes: recording.bytes, mimeType: recording.mimeType };
         throw cause;
       }
       if (session !== sessionRef.current) return;
+      livePreviewRef.current = null; setLiveText("");
       const item: HistoryItem = { id: crypto.randomUUID(), createdAt: Date.now(), profileId: current.id, profileName: current.name, usedCleanup: current.cleanupEnabled, rawText: result.rawText, finalText: result.finalText, durationMs: recording.durationMs };
       persistHistory([item, ...historyRef.current].slice(0, 250));
       if (current.pasteAfterDictation) await pasteText(result.finalText);
@@ -1078,6 +1185,7 @@ export default function App() {
     } catch (cause) {
       if (session !== sessionRef.current) return;
       phaseRef.current = "idle";
+      livePreviewRef.current = null; setLiveText("");
       let message = cause instanceof Error ? cause.message : String(cause);
       let recordingPath: string | undefined;
       if (failedAudio) {
@@ -1109,24 +1217,44 @@ The recording could not be saved: ${saveCause instanceof Error ? saveCause.messa
     recordingProfileRef.current = id;
     setRecordingProfileId(id);
     setSettings((value) => ({ ...value, activeProfileId: id }));
-    setError(""); setLogOpen(false);
+    setError(""); setLogOpen(false); setLiveText("");
     try {
-      await recorder.start();
-      // Cancelled while the microphone was still opening.
-      if (session !== sessionRef.current) { recorder.cancel(); return; }
+      let liveSession: number | null = null;
+      if (isGeminiLiveSpeech(current.transcription, "transcription")) {
+        // Open the socket first; audio captured while it connects is queued, not lost.
+        liveSession = await liveStart(current.id, current.transcription);
+        liveSessionRef.current = liveSession;
+        livePreviewRef.current = liveSession;
+        liveChainRef.current = Promise.resolve();
+      }
+      const streamTo = liveSession;
+      await recorder.start(streamTo === null ? {} : {
+        onPcm: (chunk) => { liveChainRef.current = liveChainRef.current.then(() => liveAudio(streamTo, chunk).catch(() => undefined)); },
+      });
+      // Cancelled while the microphone was still opening. cancel() left the phase at "starting",
+      // so no newer take can have begun and these resources are still this attempt's to release.
+      if (session !== sessionRef.current) { recorder.cancel(); if (streamTo !== null) void liveCancel(streamTo); phaseRef.current = "idle"; return; }
       phaseRef.current = "recording";
       setState("recording");
       if (settingsRef.current.overlayEnabled) void setOverlay(overlayFor(current, "recording"));
     } catch (cause) {
-      if (session !== sessionRef.current) return;
+      if (liveSessionRef.current !== null) { void liveCancel(liveSessionRef.current); liveSessionRef.current = null; }
       phaseRef.current = "idle";
-      fail(cause instanceof Error ? cause.message : "Microphone access was denied.", current.name);
+      if (session !== sessionRef.current) return;
+      livePreviewRef.current = null;
+      fail(cause instanceof Error ? cause.message : typeof cause === "string" ? cause : "Microphone access was denied.", current.name);
     }
   }, [fail, finish, overlayFor, recorder]);
 
   const cancel = useCallback(() => {
     sessionRef.current += 1;
-    phaseRef.current = "idle";
+    // A startup still opening the microphone resets the phase itself once it notices it was
+    // cancelled; until then a new take must not start and share the recorder with it.
+    if (phaseRef.current !== "starting") phaseRef.current = "idle";
+    if (liveSessionRef.current !== null) { void liveCancel(liveSessionRef.current); liveSessionRef.current = null; }
+    // Cancelling while the transcript is pending must also stop the fallback upload.
+    if (liveFinishingRef.current !== null) { void liveCancel(liveFinishingRef.current); liveFinishingRef.current = null; }
+    livePreviewRef.current = null; setLiveText("");
     recorder.cancel(); setError(""); setState("idle");
     const current = settingsRef.current.profiles.find((item) => item.id === recordingProfileRef.current) ?? settingsRef.current.profiles[0];
     void setOverlay(overlayFor(current, "idle", false));
@@ -1146,6 +1274,7 @@ The recording could not be saved: ${saveCause instanceof Error ? saveCause.messa
       onShortcut((profileId) => void startRef.current(profileId)),
       onCancelShortcut(() => cancelRef.current()),
       onOverlayCancel(() => cancelRef.current()),
+      onLiveTranscript((preview) => { if (preview.sessionId === livePreviewRef.current) setLiveText(preview.text); }),
     ]).then((listeners) => { if (disposed) listeners.forEach((stop) => stop()); else stops = listeners; });
     return () => { disposed = true; stops.forEach((stop) => stop()); };
   }, []);
@@ -1219,6 +1348,7 @@ The recording could not be saved: ${saveCause instanceof Error ? saveCause.messa
           profile: dictateProfile,
           color: pigmentOf(settings.profiles, dictateProfile.id)?.hex ?? MODE_PIGMENTS[0].hex,
           levels: recorder.levels,
+          liveText,
           error,
           errorLog,
           logOpen: logOpen || state === "error",
