@@ -88,9 +88,10 @@ export async function transcribe(
  * Opens a Gemini Transcribe Live session for a dictation that is starting. Pass the speech
  * settings on screen: they can be newer than the saved ones right after switching engines.
  */
-export async function liveStart(profileId: string, provider: ProviderSettings): Promise<number> {
+/** Opens a live session. With `typeLive`, finished sentences are typed into the focused app as they arrive. */
+export async function liveStart(profileId: string, provider: ProviderSettings, typeLive: boolean): Promise<number> {
   if (!isTauri()) throw new Error("Live transcription needs the desktop app.");
-  return invoke<number>("live_start", { profileId, provider });
+  return invoke<number>("live_start", { profileId, provider, typeLive });
 }
 
 /** Queues 16 kHz, 16-bit mono PCM for the session. */

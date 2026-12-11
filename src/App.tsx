@@ -644,7 +644,7 @@ const GEMINI_ENGINES: Array<{ id: GeminiEngine; label: string; description: stri
   {
     id: "live",
     label: "Transcribe Live 1",
-    description: "Streams your voice while you talk, so the text is ready about 0.3 s after you finish. No daily request cap; about $0.0064 per minute on the paid tier. Silence trimming and WAV conversion are skipped because audio streams as it is captured.",
+    description: "Streams your voice while you talk and types each sentence at the cursor as soon as you pause; the rest lands about 0.4 s after you finish. No daily request cap; about $0.0064 per minute on the paid tier. Silence trimming and WAV conversion are skipped because audio streams as it is captured.",
   },
   {
     id: "upload",
@@ -803,7 +803,7 @@ function Pipeline({ profile }: { profile: DictationProfile }) {
       <i className={`pipe-wire ${profile.cleanupEnabled ? "" : "bypass"}`} />
       <button type="button" className={`pipe-stage ${profile.cleanupEnabled ? "" : "off"}`} onClick={() => jumpTo("stage-second")}><small>Second model</small><strong>{profile.cleanupEnabled ? profile.cleanup.model || "Choose a model" : "Skipped"}</strong></button>
       <i className="pipe-wire" />
-      <button type="button" className="pipe-end" onClick={() => jumpTo("stage-delivery")}>{profile.pasteAfterDictation ? "Cursor" : "History only"}</button>
+      <button type="button" className="pipe-end" onClick={() => jumpTo("stage-delivery")}>{!profile.pasteAfterDictation ? "History only" : isGeminiLiveSpeech(profile.transcription, "transcription") && profile.typeWhileSpeaking !== false && !profile.cleanupEnabled ? "Cursor, live" : "Cursor"}</button>
     </nav>
   );
 }
@@ -870,6 +870,11 @@ function ModeView({ settings, saveState, saveError, onSettings, onSaveKey, onDel
           <div className="behavior-grid">
             <label className="setting-row"><div><strong>Language</strong><small>Leave on auto-detect unless you only speak one language.</small></div><div className="select-wrap compact"><select value={profile.language} onChange={(event) => updateProfile({ language: event.target.value })}><option value="auto">Auto-detect</option><option value="en">English</option><option value="it">Italian</option><option value="es">Spanish</option><option value="fr">French</option><option value="de">German</option><option value="pt">Portuguese</option><option value="ja">Japanese</option><option value="zh">Chinese</option></select><ChevronDown size={15} /></div></label>
             <label className="setting-row"><div><strong>Paste automatically</strong><small>Insert the finished text at the active cursor.</small></div><input type="checkbox" checked={profile.pasteAfterDictation} onChange={(event) => updateProfile({ pasteAfterDictation: event.target.checked })} /></label>
+            {isGeminiLiveSpeech(profile.transcription, "transcription") && profile.pasteAfterDictation && (
+              <label className="setting-row"><div><strong>Type while speaking</strong><small>{profile.cleanupEnabled
+                ? "Off while a second model is on: its rewrite is pasted when you finish."
+                : "Each sentence is typed at the cursor as soon as you pause. Keep the target app focused until you finish."}</small></div><input type="checkbox" disabled={profile.cleanupEnabled} checked={profile.typeWhileSpeaking !== false && !profile.cleanupEnabled} onChange={(event) => updateProfile({ typeWhileSpeaking: event.target.checked })} /></label>
+            )}
             <SensitivityControl enabled={profile.trimSilence} thresholdDb={profile.silenceThresholdDb} isRecording={isRecording} recordingLevelDb={recordingLevelDb} onEnabled={(trimSilence) => updateProfile({ trimSilence })} onThreshold={(silenceThresholdDb) => updateProfile({ silenceThresholdDb })} />
           </div>
         </Stage>
@@ -1172,7 +1177,7 @@ export default function App() {
       livePreviewRef.current = null; setLiveText("");
       const item: HistoryItem = { id: crypto.randomUUID(), createdAt: Date.now(), profileId: current.id, profileName: current.name, usedCleanup: current.cleanupEnabled, rawText: result.rawText, finalText: result.finalText, durationMs: recording.durationMs };
       persistHistory([item, ...historyRef.current].slice(0, 250));
-      if (current.pasteAfterDictation) await pasteText(result.finalText);
+      if (current.pasteAfterDictation && !result.typed) await pasteText(result.finalText);
       if (session !== sessionRef.current) return;
       phaseRef.current = "idle";
       setState("success");
@@ -1222,7 +1227,8 @@ The recording could not be saved: ${saveCause instanceof Error ? saveCause.messa
       let liveSession: number | null = null;
       if (isGeminiLiveSpeech(current.transcription, "transcription")) {
         // Open the socket first; audio captured while it connects is queued, not lost.
-        liveSession = await liveStart(current.id, current.transcription);
+        const typeLive = current.pasteAfterDictation && current.typeWhileSpeaking !== false && !current.cleanupEnabled;
+        liveSession = await liveStart(current.id, current.transcription, typeLive);
         liveSessionRef.current = liveSession;
         livePreviewRef.current = liveSession;
         liveChainRef.current = Promise.resolve();

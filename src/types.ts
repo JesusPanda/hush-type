@@ -97,6 +97,8 @@ export interface DictationProfile {
   transcriptionPrompt: string;
   systemPrompt: string;
   pasteAfterDictation: boolean;
+  /** Transcribe Live only: type each finished sentence into the focused app while speaking. Missing means on. */
+  typeWhileSpeaking?: boolean;
   trimSilence: boolean;
   silenceThresholdDb: number;
   /** Pigment id from MODE_PIGMENTS. Empty or unknown picks one from the mode's position. */
@@ -146,6 +148,8 @@ export type RecordingState = "idle" | "recording" | "processing" | "success" | "
 export interface TranscriptionResult {
   rawText: string;
   finalText: string;
+  /** Already typed into the focused app while speaking (Transcribe Live), so not pasted again. */
+  typed?: boolean;
 }
 
 export interface ProviderTestResult {
